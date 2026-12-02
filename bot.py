@@ -5,8 +5,9 @@ import json
 import io
 import zipfile
 import random
+import uuid
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from collections import Counter
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, ChatJoinRequest, ChatMemberUpdated, BufferedInputFile
@@ -14,15 +15,14 @@ from aiogram.filters import Command, ChatMemberUpdatedFilter, JOIN_TRANSITION
 from aiogram.exceptions import TelegramRetryAfter
 from aiohttp import web
 
-# Импорты для работы с фото
-from PIL import Image, ImageEnhance, ImageFilter, ImageDraw
+from PIL import Image, ImageEnhance, ImageFilter, ImageDraw, ImageOps
 import piexif
 import numpy as np
 
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("BOT_TOKEN")
-PORT = int(os.getenv("PORT", 8080)) 
-SOURCE_CHANNEL_ID = -1004306238403 
+PORT = int(os.getenv("PORT", 8080))
+SOURCE_CHANNEL_ID = -1004306238403
 STORAGE_CHANNEL_ID = -1003721670958
 
 bot = Bot(token=TOKEN)
@@ -35,212 +35,220 @@ LINKS_FILE = data_dir / "links.json"
 MESSAGES_FILE = data_dir / "messages.json"
 REQUESTS_LOG_FILE = data_dir / "requests_log.json"
 
-# --- БУФЕР ДЛЯ АЛЬБОМОВ ---
 album_buffer = {}
-album_timers = {}
 
 # =====================================================================
-# --- ВИЗУАЛЬНАЯ И ЦИФРОВАЯ УНИКАЛИЗАЦИЯ ---
+# --- ГЕНЕРАЦИЯ СЛУЧАЙНЫХ МЕТАДАННЫХ ---
 # =====================================================================
+def generate_random_exif():
+    """Создает абсолютно случайный EXIF-словарь"""
+    # Случайное устройство
+    makes_models = [
+        (b"Apple", b"iPhone 14 Pro"), (b"Apple", b"iPhone 15"),
+        (b"Samsung", b"Galaxy S23 Ultra"), (b"Samsung", b"Galaxy S24"),
+        (b"Xiaomi", b"Xiaomi 13 Pro"), (b"Xiaomi", b"Redmi Note 12"),
+        (b"Google", b"Pixel 8 Pro"), (b"Huawei", b"P60 Pro"),
+        (b"Canon", b"EOS R5"), (b"Nikon", b"Z9"), (b"Sony", b"A7R V")
+    ]
+    make, model = random.choice(makes_models)
+    
+    # Случайная дата (в пределах последних 5 лет)
+    days_ago = random.randint(0, 365 * 5)
+    random_date = datetime.now() - timedelta(days=days_ago)
+    date_str = random_date.strftime("%Y:%m:%d %H:%M:%S").encode()
+    
+    # Случайные GPS-координаты (в пределах суши, чтобы не быть в океане)
+    # Простой рандом в допустимых диапазонах
+    lat = random.uniform(-60.0, 70.0)
+    lon = random.uniform(-170.0, 170.0)
+    # Конвертация в формат EXIF (градусы, минуты, секунды)
+    def to_dms(deg):
+        d = int(abs(deg))
+        m = int((abs(deg) - d) * 60)
+        s = (abs(deg) - d - m/60) * 3600
+        return ((d, 1), (m, 1), (int(s * 100), 100))
+    
+    lat_ref = b"N" if lat >= 0 else b"S"
+    lon_ref = b"E" if lon >= 0 else b"W"
+    
+    exif_dict = {
+        "0th": {
+            piexif.ImageIFD.Make: make,
+            piexif.ImageIFD.Model: model,
+            piexif.ImageIFD.Software: random.choice([b"Adobe Photoshop 24.0", b"Lightroom 12.0", b"Snapseed", b"VSCO", b"Instagram"]),
+            piexif.ImageIFD.DateTime: date_str,
+            piexif.ImageIFD.ImageDescription: str(uuid.uuid4()).encode(), # Уникальный комментарий
+        },
+        "Exif": {
+            piexif.ExifIFD.DateTimeOriginal: date_str,
+            piexif.ExifIFD.DateTimeDigitized: date_str,
+            piexif.ExifIFD.GPSLatitudeRef: lat_ref,
+            piexif.ExifIFD.GPSLatitude: to_dms(lat),
+            piexif.ExifIFD.GPSLongitudeRef: lon_ref,
+            piexif.ExifIFD.GPSLongitude: to_dms(lon),
+            piexif.ExifIFD.ExposureTime: (1, random.randint(60, 1000)), # Дробь
+            piexif.ExifIFD.FNumber: (random.randint(14, 28), 10), # f/1.4 - f/2.8
+            piexif.ExifIFD.ISOSpeedRatings: random.choice([100, 200, 400, 800, 1600]),
+            piexif.ExifIFD.FocalLength: (random.randint(24, 85), 1),
+        }
+    }
+    return piexif.dump(exif_dict)
+
+# =====================================================================
+# --- ВИЗУАЛЬНАЯ УНИКАЛИЗАЦИЯ (ВИДИМАЯ РАЗНИЦА) ---
+# =====================================================================
+def adjust_shadows_highlights(img, shadows_val, highlights_val):
+    if shadows_val == 0 and highlights_val == 0: return img
+    img_array = np.array(img).astype(np.float32) / 255.0
+    lum = 0.299 * img_array[:,:,0] + 0.587 * img_array[:,:,1] + 0.114 * img_array[:,:,2]
+    shadow_mask = np.clip(1.0 - lum * 2, 0, 1)[:, :, np.newaxis]
+    highlight_mask = np.clip(lum * 2 - 1, 0, 1)[:, :, np.newaxis]
+    img_array = img_array + (shadows_val / 100.0 * shadow_mask) + (highlights_val / 100.0 * highlight_mask)
+    return Image.fromarray(np.clip(img_array * 255.0, 0, 255).astype(np.uint8))
 
 def apply_vignette(img, strength):
-    """Накладывает виньетку (от -100 до 100)"""
     if strength == 0: return img
     width, height = img.size
-    # Создаем радиальный градиент
     mask = Image.new('L', (width, height), 0)
     draw = ImageDraw.Draw(mask)
-    
-    # Рисуем эллипс
-    margin = min(width, height) // 4
+    margin = min(width, height) // 3
     draw.ellipse((-margin, -margin, width+margin, height+margin), fill=255)
     mask = mask.filter(ImageFilter.GaussianBlur(radius=min(width, height)//10))
-    
-    # Если сила положительная - затемняем края, если отрицательная - осветляем
     if strength > 0:
         black = Image.new('RGB', (width, height), (0, 0, 0))
-        alpha = int((strength / 100) * 255)
-        mask = mask.point(lambda p: 255 - p) # Инвертируем (черные края)
-        img = Image.composite(img, black, mask)
+        mask = mask.point(lambda p: 255 - p)
+        img = Image.composite(img, black, mask.point(lambda p: p * (strength/100)))
     else:
         white = Image.new('RGB', (width, height), (255, 255, 255))
-        alpha = int((abs(strength) / 100) * 255)
         mask = mask.point(lambda p: 255 - p)
-        img = Image.composite(img, white, mask)
+        img = Image.composite(img, white, mask.point(lambda p: p * (abs(strength)/100)))
     return img
 
-def apply_filter(img, filter_name, intensity):
-    """Применяет случайный фильтр с интенсивностью от 0 до 100"""
+def apply_win_filter(img, filter_name, intensity):
     filtered = img.copy()
-    
-    # Базовые фильтры (имитация Windows Photos)
-    if filter_name == 'warm_contrast' or filter_name == 'golden':
+    if filter_name == 'golden':
         filtered = ImageEnhance.Color(filtered).enhance(1.1)
-        filtered = ImageEnhance.Contrast(filtered).enhance(1.1)
         r, g, b = filtered.split()
-        r = r.point(lambda x: min(255, int(x * 1.05)))
+        r = r.point(lambda x: min(255, int(x * 1.1))); b = b.point(lambda x: int(x * 0.9))
         filtered = Image.merge("RGB", (r, g, b))
-    elif filter_name == 'cold_light' or filter_name == 'calm':
-        filtered = ImageEnhance.Color(filtered).enhance(0.9)
-        b, g, r = filtered.split()
-        b = b.point(lambda x: min(255, int(x * 1.05)))
+    elif filter_name == 'cold_light':
+        filtered = ImageEnhance.Brightness(filtered).enhance(1.05)
+        r, g, b = filtered.split()
+        b = b.point(lambda x: min(255, int(x * 1.15))); r = r.point(lambda x: int(x * 0.9))
         filtered = Image.merge("RGB", (r, g, b))
     elif filter_name == 'dramatic':
-        filtered = ImageEnhance.Contrast(filtered).enhance(1.25)
-        filtered = ImageEnhance.Color(filtered).enhance(0.8)
-    elif filter_name == 'bright_cool':
-        filtered = ImageEnhance.Brightness(filtered).enhance(1.1)
-        filtered = ImageEnhance.Color(filtered).enhance(0.9)
-    elif filter_name == 'ray':
+        filtered = ImageEnhance.Contrast(filtered).enhance(1.3)
+        filtered = ImageEnhance.Color(filtered).enhance(0.85)
+    elif filter_name == 'calm':
+        filtered = ImageEnhance.Contrast(filtered).enhance(0.9)
         filtered = ImageEnhance.Brightness(filtered).enhance(1.05)
+    elif filter_name == 'warm_contrast':
+        filtered = ImageEnhance.Contrast(filtered).enhance(1.15)
+        r, g, b = filtered.split(); r = r.point(lambda x: min(255, int(x * 1.05)))
+        filtered = Image.merge("RGB", (r, g, b))
+    elif filter_name == 'bright_cool':
+        filtered = ImageEnhance.Brightness(filtered).enhance(1.15)
+        filtered = ImageEnhance.Color(filtered).enhance(0.95)
+    elif filter_name == 'ray':
+        filtered = ImageEnhance.Brightness(filtered).enhance(1.1)
         filtered = filtered.filter(ImageFilter.GaussianBlur(0.5))
     elif filter_name == 'perforation':
-        # Имитация старой пленки
-        filtered = ImageEnhance.Color(filtered).enhance(0.85)
+        filtered = ImageEnhance.Color(filtered).enhance(0.8)
         filtered = ImageEnhance.Contrast(filtered).enhance(1.1)
-    
-    # Смешиваем с оригиналом на основе интенсивности (0-100)
-    alpha = intensity / 100.0
-    result = Image.blend(img, filtered, alpha)
-    return result
+        noise = np.random.randint(-5, 5, np.array(filtered).shape, dtype='int16')
+        filtered = Image.fromarray(np.clip(np.array(filtered) + noise, 0, 255).astype('uint8'))
+    return Image.blend(img, filtered, intensity / 100.0)
 
 def apply_visual_uniqueness(img):
-    """Применяет визуальную уникализацию по ТЗ"""
-    # 1. Поворот от 0.3 до 2.7 градусов
-    angle = random.uniform(0.3, 2.7) * random.choice([-1, 1])
-    img = img.rotate(angle, resample=Image.BICUBIC, expand=False)
-
-    # 2. Настройка (Яркость, Экспозиция, Контраст, Выделение, Тени, Виньетка, Насыщенность, Тепло, Оттенок, Резкость)
-    # Яркость -4 до 4
-    img = ImageEnhance.Brightness(img).enhance(1.0 + (random.uniform(-4, 4) / 100))
-    # Контраст -5 до 5
-    img = ImageEnhance.Contrast(img).enhance(1.0 + (random.uniform(-5, 5) / 100))
-    # Насыщенность -4 до 5
-    img = ImageEnhance.Color(img).enhance(1.0 + (random.uniform(-4, 5) / 100))
-    # Резкость -5 до 5
-    img = ImageEnhance.Sharpness(img).enhance(1.0 + (random.uniform(-5, 5) / 100))
-    
-    # Тепло -3 до 3
-    warmth = random.uniform(-3, 3) / 100
+    # 1. Авто-улучшение
+    if random.random() > 0.3: img = ImageOps.autocontrast(img, cutoff=random.randint(1, 3))
+    # 2. Поворот (заметный)
+    img = img.rotate(random.uniform(0.3, 2.7) * random.choice([-1, 1]), resample=Image.BICUBIC, expand=False)
+    # 3. Ползунки
+    img = ImageEnhance.Brightness(img).enhance(1.0 + (random.uniform(-8, 8) / 100))
+    img = ImageEnhance.Contrast(img).enhance(1.0 + (random.uniform(-10, 10) / 100))
+    img = ImageEnhance.Color(img).enhance(1.0 + (random.uniform(-8, 10) / 100))
+    img = ImageEnhance.Sharpness(img).enhance(1.0 + (random.uniform(-8, 8) / 100))
+    img = adjust_shadows_highlights(img, random.uniform(-15, 15), random.uniform(-15, 15))
+    # Тепло
+    warmth = random.uniform(-5, 5) / 100
     r, g, b = img.split()
-    r = r.point(lambda x: min(255, int(x * (1 + warmth))))
-    b = b.point(lambda x: min(255, int(x * (1 - warmth))))
+    r = r.point(lambda x: min(255, int(x * (1 + warmth)))); b = b.point(lambda x: min(255, int(x * (1 - warmth))))
     img = Image.merge("RGB", (r, g, b))
-    
-    # Виньетка -100 до 100
-    vignette_strength = random.randint(-100, 100)
-    img = apply_vignette(img, vignette_strength)
-
-    # 3. Фильтры (случайный из списка)
-    filters_list = ['perforation', 'golden', 'ray', 'warm_contrast', 'calm', 'cold_light', 'bright_cool', 'dramatic']
-    chosen_filter = random.choice(filters_list)
-    # Интенсивность от 20 до 60, чтобы не убить фото
-    intensity = random.randint(20, 60)
-    img = apply_filter(img, chosen_filter, intensity)
-    
+    # Виньетка
+    img = apply_vignette(img, random.randint(-80, 80))
+    # Фильтр
+    filters_list = ['golden', 'cold_light', 'dramatic', 'calm', 'warm_contrast', 'bright_cool', 'ray', 'perforation']
+    img = apply_win_filter(img, random.choice(filters_list), random.randint(30, 70))
     return img
 
+# =====================================================================
+# --- ЦИФРОВАЯ УНИКАЛИЗАЦИЯ (ЖЕСТКАЯ) ---
+# =====================================================================
 def apply_digital_uniqueness(img, preset):
-    """Применяет один из 4-х пресетов цифровой уникализации"""
-    exif_bytes = piexif.dump({})
+    extra_bytes = b""
     quality = 90
+    # Всегда немного меняем разрешение
+    img = img.resize((img.width + random.choice([-2, -1, 1, 2]), img.height + random.choice([-2, -1, 1, 2])), Image.Resampling.LANCZOS)
     
     if preset == 'affku':
-        # Пресет 1: Много шума, сильное изменение размера
-        img = img.resize((img.width + random.randint(-5, 5), img.height + random.randint(-5, 5)), Image.Resampling.LANCZOS)
-        # Добавляем шум
         img_array = np.array(img)
-        noise = np.random.randint(-10, 10, img_array.shape, dtype='int16')
-        img_array = np.clip(img_array + noise, 0, 255).astype('uint8')
-        img = Image.fromarray(img_array)
-        quality = 85
-
+        noise = np.random.randint(-15, 15, img_array.shape, dtype='int16')
+        img = Image.fromarray(np.clip(img_array + noise, 0, 255).astype('uint8'))
+        quality = random.randint(75, 85); extra_bytes = os.urandom(512)
     elif preset == 'wizard':
-        # Пресет 2: Легкий шум, подмена EXIF под телефон
-        img = img.resize((img.width + random.choice([-2, -1, 1, 2]), img.height + random.choice([-2, -1, 1, 2])), Image.Resampling.LANCZOS)
         img_array = np.array(img)
-        noise = np.random.randint(-3, 3, img_array.shape, dtype='int16')
-        img_array = np.clip(img_array + noise, 0, 255).astype('uint8')
-        img = Image.fromarray(img_array)
-        exif_dict = {"0th": {piexif.ImageIFD.Make: b"Xiaomi", piexif.ImageIFD.Model: b"Redmi Note 10"}}
-        exif_bytes = piexif.dump(exif_dict)
-        quality = 92
-
+        noise = np.random.randint(-5, 5, img_array.shape, dtype='int16')
+        img = Image.fromarray(np.clip(img_array + noise, 0, 255).astype('uint8'))
+        quality = random.randint(88, 92); extra_bytes = os.urandom(256)
     elif preset == 'clicklead':
-        # Пресет 3: YCbCr субдискретизация, полная подмена EXIF
-        img = img.resize((img.width + 1, img.height - 1), Image.Resampling.LANCZOS)
         img = img.convert('YCbCr').convert('RGB')
-        exif_dict = {
-            "0th": {piexif.ImageIFD.Make: b"Apple", piexif.ImageIFD.Model: b"iPhone 13"},
-            "Exif": {piexif.ExifIFD.DateTimeOriginal: b"2024:01:01 12:00:00"}
-        }
-        exif_bytes = piexif.dump(exif_dict)
-        quality = 95
-
+        quality = random.randint(92, 96); extra_bytes = os.urandom(128)
     elif preset == 'custom':
-        # Пресет 4: Двойное сжатие, подпись в EXIF
-        temp_io = io.BytesIO()
-        img.save(temp_io, format='JPEG', quality=88)
-        temp_io.seek(0)
+        temp_io = io.BytesIO(); img.save(temp_io, format='JPEG', quality=85); temp_io.seek(0)
         img = Image.open(temp_io)
-        exif_dict = {"0th": {piexif.ImageIFD.Copyright: b"Custom_Uniq"}}
-        exif_bytes = piexif.dump(exif_dict)
-        quality = 90
+        quality = random.randint(85, 90); extra_bytes = os.urandom(1024)
 
-    return img, exif_bytes, quality
+    exif_bytes = generate_random_exif()
+    img_byte_arr = io.BytesIO()
+    img.save(img_byte_arr, format='JPEG', quality=quality, exif=exif_bytes)
+    img_byte_arr.seek(0)
+    return img_byte_arr.read() + extra_bytes
 
-# --- ЛОГИКА ОБРАБОТКИ АЛЬБОМА И ОТПРАВКИ ZIP ---
+# =====================================================================
+# --- ОБРАБОТКА АЛЬБОМА ---
+# =====================================================================
 async def process_album(messages, base_name, chat_id, msg_to_edit):
     presets = ['affku', 'wizard', 'clicklead', 'custom']
     zip_buffer = io.BytesIO()
     count = 0
-    
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
         for i, message in enumerate(messages):
             try:
                 photo = message.photo[-1]
                 file = await bot.get_file(photo.file_id)
                 file_bytes = await bot.download_file(file.file_path)
-                
                 original_img = Image.open(io.BytesIO(file_bytes.read())).convert("RGB")
                 
-                # 1. Визуальная уникализация
                 img = apply_visual_uniqueness(original_img)
+                final_bytes = apply_digital_uniqueness(img, presets[i % 4])
                 
-                # 2. Цифровая уникализация
-                preset = presets[i % 4]
-                img, exif_bytes, quality = apply_digital_uniqueness(img, preset)
-                
-                # Сохраняем в архив
-                img_byte_arr = io.BytesIO()
-                img.save(img_byte_arr, format='JPEG', quality=quality, exif=exif_bytes)
-                img_byte_arr.seek(0)
-                
-                # Название файла: Название_1_affku.jpg
                 safe_base = re.sub(r'[^\w\s\-]', '_', base_name).strip()
-                file_name = f"{safe_base}_{i+1}_{preset}.jpg"
-                zip_file.writestr(file_name, img_byte_arr.read())
+                zip_file.writestr(f"{safe_base}_{i+1}.jpg", final_bytes)
                 count += 1
-                
             except Exception as e:
                 print(f"Ошибка обработки фото: {e}")
 
     zip_buffer.seek(0)
-    
     if count > 0:
         document = BufferedInputFile(zip_buffer.read(), filename=f"{base_name}.zip")
-        await bot.send_document(
-            chat_id=chat_id, 
-            document=document, 
-            caption=f"✅ Готово! {count} уникальных фото в архиве.\n(Визуал + Цифра)"
-        )
+        await bot.send_document(chat_id=chat_id, document=document, caption=f"✅ Готово! {count} уникальных фото в архиве.\n(Визуал + Рандомные метаданные)")
         await msg_to_edit.delete()
     else:
         await msg_to_edit.edit_text("⚠️ Не удалось обработать фото.")
 
 async def finalize_album(group_id, chat_id, msg_to_edit):
-    """Вызывается после ожидания, чтобы собрать все фото и запустить обработку"""
-    await asyncio.sleep(2) # Ждем 2 секунды, чтобы Telegram прислал все фото
+    await asyncio.sleep(2)
     if group_id in album_buffer:
         messages = album_buffer[group_id]
         base_name = messages[0].caption or "Uniq"
@@ -249,28 +257,24 @@ async def finalize_album(group_id, chat_id, msg_to_edit):
 
 @dp.message(F.photo)
 async def handle_unique_photo(message: Message):
-    # Если это одиночное фото
     if not message.media_group_id:
         caption = message.caption or "Photo"
-        msg = await message.reply("⚙️ Уникализирую фото (Визуал + Цифра)...")
+        msg = await message.reply("⚙️ Уникализирую (Визуал + Рандомные метаданные)...")
         await process_album([message], caption, message.chat.id, msg)
         return
-
-    # Если это альбом (медиагруппа)
     group_id = message.media_group_id
     if group_id not in album_buffer:
         album_buffer[group_id] = []
         msg = await message.reply("⚙️ Собираю фото из альбома...")
         asyncio.create_task(finalize_album(group_id, message.chat.id, msg))
-    
     album_buffer[group_id].append(message)
 
 # =====================================================================
-# --- ОСТАЛЬНОЙ КОД БОТА (СТАТИСТИКА, ССЫЛКИ И Т.Д.) ---
+# --- ОСТАЛЬНОЙ КОД (СТАТИСТИКА, ССЫЛКИ) ---
 # =====================================================================
 def load_stats():
     if STATS_FILE.exists():
-        with open(STATS_FILE, "r", encoding="utf-8") as f: 
+        with open(STATS_FILE, "r", encoding="utf-8") as f:
             stats = json.load(f)
             for link, data in stats.items():
                 if isinstance(data.get("requests"), int):
@@ -363,47 +367,34 @@ async def handle_get_stats(request):
     stats, links = load_stats(), load_links()
     result = []
     for name, url in links.items():
-        reqs = len(stats.get(name, {}).get("requests", []))
-        joins = len(stats.get(name, {}).get("joins", []))
+        reqs = len(stats.get(name, {}).get("requests", [])); joins = len(stats.get(name, {}).get("joins", []))
         result.append({"name": name, "requests": reqs, "joins": joins, "url": url})
     for name, v in stats.items():
-        if name not in links:
-            result.append({"name": name, "requests": len(v.get("requests", [])), "joins": len(v.get("joins", [])), "url": ""})
+        if name not in links: result.append({"name": name, "requests": len(v.get("requests", [])), "joins": len(v.get("joins", [])), "url": ""})
     return web.json_response(result, headers={"Access-Control-Allow-Origin": "*"})
 
 async def handle_get_dashboard(request):
-    stats = load_stats()
-    total = sum(len(v.get("requests", [])) for v in stats.values())
-    cycles = get_cycles()
+    stats = load_stats(); total = sum(len(v.get("requests", [])) for v in stats.values()); cycles = get_cycles()
     now_kyiv = datetime.now(timezone.utc) + timedelta(hours=3)
     if now_kyiv.hour < 7:
-        current_date = (now_kyiv - timedelta(days=1)).strftime("%Y-%m-%d")
-        yesterday_date = (now_kyiv - timedelta(days=2)).strftime("%Y-%m-%d")
+        current_date = (now_kyiv - timedelta(days=1)).strftime("%Y-%m-%d"); yesterday_date = (now_kyiv - timedelta(days=2)).strftime("%Y-%m-%d")
     else:
-        current_date = now_kyiv.strftime("%Y-%m-%d")
-        yesterday_date = (now_kyiv - timedelta(days=1)).strftime("%Y-%m-%d")
-    today = len(cycles.get(current_date, set()))
-    yesterday = len(cycles.get(yesterday_date, set()))
+        current_date = now_kyiv.strftime("%Y-%m-%d"); yesterday_date = (now_kyiv - timedelta(days=1)).strftime("%Y-%m-%d")
+    today = len(cycles.get(current_date, set())); yesterday = len(cycles.get(yesterday_date, set()))
     return web.json_response({"total_requests": total, "today_requests": today, "yesterday_requests": yesterday}, headers={"Access-Control-Allow-Origin": "*"})
 
 async def handle_get_daily_report(request):
-    report = {"history": []}
-    cycles = get_cycles()
+    report = {"history": []}; cycles = get_cycles()
     if not cycles: return web.json_response(report, headers={"Access-Control-Allow-Origin": "*"})
     now_kyiv = datetime.now(timezone.utc) + timedelta(hours=3)
-    if now_kyiv.hour < 7:
-        current_cycle_date = (now_kyiv - timedelta(days=1)).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
-    else:
-        current_cycle_date = now_kyiv.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+    if now_kyiv.hour < 7: current_cycle_date = (now_kyiv - timedelta(days=1)).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+    else: current_cycle_date = now_kyiv.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
     earliest_date = datetime.strptime(min(cycles.keys()), "%Y-%m-%d") if cycles else current_cycle_date
     temp_date = current_cycle_date
     while temp_date >= earliest_date:
-        cycle_key = temp_date.strftime("%Y-%m-%d")
-        start_date = temp_date
-        end_date = start_date + timedelta(days=1)
+        cycle_key = temp_date.strftime("%Y-%m-%d"); start_date = temp_date; end_date = start_date + timedelta(days=1)
         period_str = f"{start_date.strftime('%d.%m')} 07:00 — {end_date.strftime('%d.%m')} 07:00"
-        cycle_users = cycles.get(cycle_key, set())
-        link_counts = Counter()
+        cycle_users = cycles.get(cycle_key, set()); link_counts = Counter()
         for u_id, l_name in cycle_users: link_counts[l_name] += 1
         details = [{"link": k, "count": v} for k, v in link_counts.most_common()]
         report["history"].append({"period": period_str, "total": len(cycle_users), "details": details})
@@ -414,17 +405,13 @@ async def handle_create_single(request):
     headers = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type"}
     if request.method == 'OPTIONS': return web.Response(status=200, headers=headers)
     try:
-        data = await request.json()
-        channel_name, index, count = data.get("name"), data.get("index"), data.get("count", 1)
-        link_name = f"{index}_{channel_name}"
-        links, msgs = load_links(), load_messages()
-        retry = True
-        url = None
+        data = await request.json(); channel_name, index, count = data.get("name"), data.get("index"), data.get("count", 1)
+        link_name = f"{index}_{channel_name}"; links, msgs = load_links(), load_messages()
+        retry = True; url = None
         while retry:
             try:
                 link = await bot.create_chat_invite_link(chat_id=SOURCE_CHANNEL_ID, name=link_name, creates_join_request=True)
-                url = link.invite_link; links[link_name] = url
-                await asyncio.sleep(2.0); retry = False
+                url = link.invite_link; links[link_name] = url; await asyncio.sleep(2.0); retry = False
             except TelegramRetryAfter as e: await asyncio.sleep(e.retry_after + 2)
             except Exception as e: return web.json_response({"status": "error", "message": str(e)}, status=500, headers=headers)
         save_links(links)
@@ -443,11 +430,9 @@ async def handle_delete_links(request):
     headers = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type"}
     if request.method == 'OPTIONS': return web.Response(status=200, headers=headers)
     try:
-        data = await request.json()
-        names = data.get("names", [])
+        data = await request.json(); names = data.get("names", [])
         stats, links, msgs = load_stats(), load_links(), load_messages()
-        count = 0
-        del_channels = set()
+        count = 0; del_channels = set()
         for name in names:
             if name in links:
                 try: await bot.revoke_chat_invite_link(chat_id=SOURCE_CHANNEL_ID, invite_link=links[name])
@@ -469,10 +454,8 @@ async def handle_delete_links(request):
 async def cmd_delete(message: Message):
     args = message.text.replace("/delete", "").strip()
     if not args: return
-    names = args.split()
-    stats, links, msgs = load_stats(), load_links(), load_messages()
-    count = 0
-    del_channels = set()
+    names = args.split(); stats, links, msgs = load_stats(), load_links(), load_messages()
+    count = 0; del_channels = set()
     for name in names:
         if name in links:
             try: await bot.revoke_chat_invite_link(chat_id=SOURCE_CHANNEL_ID, invite_link=links[name])
@@ -497,8 +480,7 @@ async def cmd_start(message: Message):
 async def handle_text_list(message: Message):
     args = message.text.strip()
     if not args: return
-    lines = [line.strip() for line in args.split("\n") if line.strip()]
-    tasks, total_links = [], 0
+    lines = [line.strip() for line in args.split("\n") if line.strip()]; tasks, total_links = [], 0
     for line in lines:
         try:
             if "|" in line:
@@ -512,8 +494,7 @@ async def handle_text_list(message: Message):
     if total_links == 0: return
     
     def build_text():
-        done = sum(t["current"] for t in tasks)
-        pct = int((done / total_links) * 100)
+        done = sum(t["current"] for t in tasks); pct = int((done / total_links) * 100)
         bar = "▰" * int(pct / 10) + "▱" * (10 - int(pct / 10))
         t_text = "".join([f"{'✅' if t['current']==t['target'] else ('⏳' if t['current']>0 else '⏸')} {t['name']}: <code>{t['current']}/{t['target']}</code>\n" for t in tasks])
         return f"🚀 <b>Генерация</b>\n<code>[{bar}]</code> <b>{pct}%</b>\nГотово: <b>{done} из {total_links}</b>\n\n{t_text}"
@@ -523,16 +504,14 @@ async def handle_text_list(message: Message):
     msg = await message.answer(build_text(), parse_mode="HTML")
     created, links, msgs = 0, load_links(), load_messages()
     for task in tasks:
-        clean_name = task["name"]
-        c_links = []
+        clean_name = task["name"]; c_links = []
         for i in range(1, task["target"] + 1):
             link_name = f"{i}_{clean_name}"
             while True:
                 try:
                     link = await bot.create_chat_invite_link(chat_id=SOURCE_CHANNEL_ID, name=link_name, creates_join_request=True)
                     c_links.append(link.invite_link); links[link_name] = link.invite_link
-                    task["current"] += 1; created += 1
-                    break 
+                    task["current"] += 1; created += 1; break
                 except TelegramRetryAfter as e:
                     try: await msg.edit_text(build_text() + f"\n⏳ Ждем {e.retry_after}...", parse_mode="HTML")
                     except: pass
@@ -559,10 +538,8 @@ async def main():
     app.router.add_options('/api/create_single', handle_create_single)
     app.router.add_post('/api/delete', handle_delete_links)
     app.router.add_options('/api/delete', handle_delete_links)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, '0.0.0.0', PORT)
-    await site.start()
+    runner = web.AppRunner(app); await runner.setup()
+    site = web.TCPSite(runner, '0.0.0.0', PORT); await site.start()
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
