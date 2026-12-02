@@ -61,12 +61,13 @@ def generate_random_exif():
     # Простой рандом в допустимых диапазонах
     lat = random.uniform(-60.0, 70.0)
     lon = random.uniform(-170.0, 170.0)
+
     # Конвертация в формат EXIF (градусы, минуты, секунды)
     def to_dms(deg):
         d = int(abs(deg))
         m = int((abs(deg) - d) * 60)
-        s = (abs(deg) - d - m/60) * 3600
-        return ((d, 1), (m, 1), (int(s * 100), 100))
+        s = (abs(deg) - d - m / 60) * 3600
+        return ((d, 1), (m, 1), (max(0, int(s * 100)), 100))
     
     lat_ref = b"N" if lat >= 0 else b"S"
     lon_ref = b"E" if lon >= 0 else b"W"
@@ -82,17 +83,23 @@ def generate_random_exif():
         "Exif": {
             piexif.ExifIFD.DateTimeOriginal: date_str,
             piexif.ExifIFD.DateTimeDigitized: date_str,
-            piexif.ExifIFD.GPSLatitudeRef: lat_ref,
-            piexif.ExifIFD.GPSLatitude: to_dms(lat),
-            piexif.ExifIFD.GPSLongitudeRef: lon_ref,
-            piexif.ExifIFD.GPSLongitude: to_dms(lon),
             piexif.ExifIFD.ExposureTime: (1, random.randint(60, 1000)), # Дробь
             piexif.ExifIFD.FNumber: (random.randint(14, 28), 10), # f/1.4 - f/2.8
             piexif.ExifIFD.ISOSpeedRatings: random.choice([100, 200, 400, 800, 1600]),
             piexif.ExifIFD.FocalLength: (random.randint(24, 85), 1),
-        }
+        },
+        "GPS": {
+            piexif.GPSIFD.GPSLatitudeRef: lat_ref,
+            piexif.GPSIFD.GPSLatitude: to_dms(lat),
+            piexif.GPSIFD.GPSLongitudeRef: lon_ref,
+            piexif.GPSIFD.GPSLongitude: to_dms(lon),
+        },
     }
-    return piexif.dump(exif_dict)
+    try:
+        return piexif.dump(exif_dict)
+    except Exception:
+        exif_dict.pop("GPS", None)
+        return piexif.dump(exif_dict)
 
 # =====================================================================
 # --- ВИЗУАЛЬНАЯ УНИКАЛИЗАЦИЯ (ВИДИМАЯ РАЗНИЦА) ---
@@ -189,7 +196,9 @@ def apply_digital_uniqueness(img, preset):
     extra_bytes = b""
     quality = 90
     # Всегда немного меняем разрешение
-    img = img.resize((img.width + random.choice([-2, -1, 1, 2]), img.height + random.choice([-2, -1, 1, 2])), Image.Resampling.LANCZOS)
+    new_w = max(1, img.width + random.choice([-2, -1, 1, 2]))
+    new_h = max(1, img.height + random.choice([-2, -1, 1, 2]))
+    img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
     
     if preset == 'affku':
         img_array = np.array(img)
@@ -206,12 +215,16 @@ def apply_digital_uniqueness(img, preset):
         quality = random.randint(92, 96); extra_bytes = os.urandom(128)
     elif preset == 'custom':
         temp_io = io.BytesIO(); img.save(temp_io, format='JPEG', quality=85); temp_io.seek(0)
-        img = Image.open(temp_io)
+        img = Image.open(temp_io).convert("RGB")
         quality = random.randint(85, 90); extra_bytes = os.urandom(1024)
 
     exif_bytes = generate_random_exif()
     img_byte_arr = io.BytesIO()
-    img.save(img_byte_arr, format='JPEG', quality=quality, exif=exif_bytes)
+    try:
+        img.save(img_byte_arr, format='JPEG', quality=quality, exif=exif_bytes)
+    except Exception:
+        img_byte_arr = io.BytesIO()
+        img.save(img_byte_arr, format='JPEG', quality=quality)
     img_byte_arr.seek(0)
     return img_byte_arr.read() + extra_bytes
 
@@ -233,7 +246,7 @@ async def process_album(messages, base_name, chat_id, msg_to_edit):
                 img = apply_visual_uniqueness(original_img)
                 final_bytes = apply_digital_uniqueness(img, presets[i % 4])
                 
-                safe_base = re.sub(r'[^\w\s\-]', '_', base_name).strip()
+                safe_base = re.sub(r'[^\w\s\-]', '_', base_name).strip() or "Uniq"
                 zip_file.writestr(f"{safe_base}_{i+1}.jpg", final_bytes)
                 count += 1
             except Exception as e:
@@ -241,7 +254,8 @@ async def process_album(messages, base_name, chat_id, msg_to_edit):
 
     zip_buffer.seek(0)
     if count > 0:
-        document = BufferedInputFile(zip_buffer.read(), filename=f"{base_name}.zip")
+        safe_zip_name = re.sub(r'[^\w\s\-]', '_', base_name).strip() or "Uniq"
+        document = BufferedInputFile(zip_buffer.read(), filename=f"{safe_zip_name}.zip")
         await bot.send_document(chat_id=chat_id, document=document, caption=f"✅ Готово! {count} уникальных фото в архиве.\n(Визуал + Рандомные метаданные)")
         await msg_to_edit.delete()
     else:
@@ -511,37 +525,4 @@ async def handle_text_list(message: Message):
                 try:
                     link = await bot.create_chat_invite_link(chat_id=SOURCE_CHANNEL_ID, name=link_name, creates_join_request=True)
                     c_links.append(link.invite_link); links[link_name] = link.invite_link
-                    task["current"] += 1; created += 1; break
-                except TelegramRetryAfter as e:
-                    try: await msg.edit_text(build_text() + f"\n⏳ Ждем {e.retry_after}...", parse_mode="HTML")
-                    except: pass
-                    await asyncio.sleep(e.retry_after + 2)
-                except: break
-            try: await msg.edit_text(build_text(), parse_mode="HTML")
-            except: pass
-            await asyncio.sleep(2.0)
-        if c_links:
-            try:
-                safe_title = re.sub(r'([_*\[\]()~`>#+\-=|{}.!])', r'\\\1', task['name'])
-                sent = await bot.send_message(STORAGE_CHANNEL_ID, f"📁 **{safe_title}**\n```\n{chr(10).join(c_links)}\n```", parse_mode="MarkdownV2")
-                msgs[task["name"]] = sent.message_id
-            except: pass
-    save_links(links); save_messages(msgs)
-    await msg.edit_text(f"🎉 Готово! {created} ссылок.", parse_mode="HTML")
-
-async def main():
-    app = web.Application()
-    app.router.add_get('/api/stats', handle_get_stats)
-    app.router.add_get('/api/dashboard', handle_get_dashboard)
-    app.router.add_get('/api/daily_report', handle_get_daily_report)
-    app.router.add_post('/api/create_single', handle_create_single)
-    app.router.add_options('/api/create_single', handle_create_single)
-    app.router.add_post('/api/delete', handle_delete_links)
-    app.router.add_options('/api/delete', handle_delete_links)
-    runner = web.AppRunner(app); await runner.setup()
-    site = web.TCPSite(runner, '0.0.0.0', PORT); await site.start()
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
-
-if __name__ == "__main__":
-    asyncio.run(main())
+                    task["current"] += 1; created += 1;
