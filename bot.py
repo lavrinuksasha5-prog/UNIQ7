@@ -28,19 +28,36 @@ MAX_COPIES = 30
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
-# Временные буферы в памяти
 album_buffer: dict[str, list[Message]] = {}
 pending_jobs: dict[int, dict] = {}
 
 
 # =====================================================================
-# --- РАНДОМНЫЕ ИМЕНА ---
+# --- РАЗНЫЙ ПОЧЕРК ИМЕН ФАЙЛОВ ПОД КАЖДЫЙ ЦИФРОВОЙ ПРИНЦИП ---
 # =====================================================================
-def generate_random_id(length: int | None = None) -> str:
-    """Генерирует короткое случайное имя файла/архива (буквы + цифры)."""
-    alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
-    size = length if length is not None else random.choice([7, 8, 9, 10])
-    return "".join(random.choices(alphabet, k=size))
+def generate_name_for_method(method_id: int) -> str:
+    """
+    Возвращает имя файла с расширением в стиле конкретного цифрового принципа:
+      - method_id == 0: длинный mixed-case (20-24 символа), .jpeg
+      - method_id == 1: средний mixed-case (12-15 символов), .jpg
+      - method_id == 2: короткий lowercase hex (7-10 символов), .jpeg
+    """
+    mixed_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    hex_chars = "0123456789abcdef"
+
+    if method_id == 0:
+        stem = "".join(random.choices(mixed_chars, k=random.randint(20, 24)))
+        return f"{stem}.jpeg"
+    if method_id == 1:
+        stem = "".join(random.choices(mixed_chars, k=random.randint(12, 15)))
+        return f"{stem}.jpg"
+    stem = "".join(random.choices(hex_chars, k=random.randint(7, 10)))
+    return f"{stem}.jpeg"
+
+
+def generate_random_archive_name() -> str:
+    """Генерирует случайное имя ZIP-архива в одном из трёх форматов."""
+    return f"{generate_name_for_method(random.randint(0, 2)).rsplit('.', 1)[0]}.zip"
 
 
 def extract_copies_from_text(text: str | None) -> int | None:
@@ -52,7 +69,6 @@ def extract_copies_from_text(text: str | None) -> int | None:
         val = int(cleaned)
         if MIN_COPIES <= val <= MAX_COPIES:
             return val
-    # Также поддерживаем число в конце подписи, например 'Н 10'
     parts = cleaned.split()
     if parts and parts[-1].isdigit():
         val = int(parts[-1])
@@ -92,17 +108,25 @@ def _deg_to_dms(deg: float) -> tuple[tuple[int, int], tuple[int, int], tuple[int
     return ((d, 1), (m, 1), (s, 100))
 
 
-def generate_random_exif() -> bytes:
+def generate_random_exif(profile_id: int = 0) -> bytes:
     """Создаёт свежий валидный EXIF-блок без старых данных."""
-    devices = [
-        (b"Apple", b"iPhone 14 Pro", b"17.5"),
-        (b"Apple", b"iPhone 15 Pro", b"17.6"),
-        (b"Apple", b"iPhone 16", b"18.1"),
-        (b"Samsung", b"Galaxy S23 Ultra", b"S918BXXU5CXE1"),
-        (b"Samsung", b"Galaxy S24", b"S921BXXU2AXE1"),
-        (b"Google", b"Pixel 8 Pro", b"AP2A.240905.003"),
-        (b"Xiaomi", b"13 Pro", b"23021RAA2Y"),
+    profiles = [
+        [
+            (b"Apple", b"iPhone 14 Pro", b"17.5.1"),
+            (b"Apple", b"iPhone 15 Pro", b"17.6.1"),
+            (b"Apple", b"iPhone 16 Pro", b"18.1.1"),
+        ],
+        [
+            (b"Samsung", b"Galaxy S23 Ultra", b"S918BXXU6EXF1"),
+            (b"Samsung", b"Galaxy S24 Ultra", b"S928BXXU3AXH1"),
+        ],
+        [
+            (b"Google", b"Pixel 8 Pro", b"AP2A.240905.003"),
+            (b"Google", b"Pixel 9 Pro", b"AD1A.240829.003"),
+            (b"Xiaomi", b"14 Ultra", b"1.0.12.0.UNACNXM"),
+        ],
     ]
+    devices = profiles[profile_id % len(profiles)]
     make, model, software = random.choice(devices)
 
     days_ago = random.randint(1, 365 * 2)
@@ -114,6 +138,7 @@ def generate_random_exif() -> bytes:
         (48.0, 55.0, 18.0, 38.0),
         (37.0, 46.0, -9.0, 25.0),
         (34.0, 44.0, -118.0, -74.0),
+        (49.0, 54.0, -2.0, 2.0),
     ]
     lat_min, lat_max, lon_min, lon_max = random.choice(regions)
     lat = random.uniform(lat_min, lat_max)
@@ -126,15 +151,15 @@ def generate_random_exif() -> bytes:
             piexif.ImageIFD.Software: software,
             piexif.ImageIFD.DateTime: date_str,
             piexif.ImageIFD.Orientation: 1,
-            piexif.ImageIFD.ImageDescription: uuid.uuid4().hex[:16].encode("ascii"),
+            piexif.ImageIFD.ImageDescription: uuid.uuid4().hex.encode("ascii"),
         },
         "Exif": {
             piexif.ExifIFD.DateTimeOriginal: date_str,
             piexif.ExifIFD.DateTimeDigitized: date_str,
-            piexif.ExifIFD.ExposureTime: (1, random.choice([125, 250, 500, 1000])),
-            piexif.ExifIFD.FNumber: _to_rational(random.choice([1.6, 1.8, 2.0, 2.2, 2.8]), 10),
-            piexif.ExifIFD.ISOSpeedRatings: random.choice([64, 100, 200, 400]),
-            piexif.ExifIFD.FocalLength: (random.choice([24, 26, 35, 50, 70]), 1),
+            piexif.ExifIFD.ExposureTime: (1, random.choice([100, 125, 250, 500, 1000, 2000])),
+            piexif.ExifIFD.FNumber: _to_rational(random.choice([1.4, 1.6, 1.8, 2.0, 2.2, 2.8]), 10),
+            piexif.ExifIFD.ISOSpeedRatings: random.choice([50, 64, 100, 160, 200, 400]),
+            piexif.ExifIFD.FocalLength: (random.choice([23, 24, 26, 35, 50, 70]), 1),
         },
         "GPS": {
             piexif.GPSIFD.GPSLatitudeRef: b"N" if lat >= 0 else b"S",
@@ -155,7 +180,7 @@ def generate_random_exif() -> bytes:
 
 
 # =====================================================================
-# --- ВИЗУАЛЬНАЯ УНИКАЛИЗАЦИЯ (В СТИЛЕ РЕДАКТОРА ИЗ ВИДЕО) ---
+# --- ВИЗУАЛЬНАЯ УНИКАЛИЗАЦИЯ ---
 # =====================================================================
 def safe_rotate_and_crop(img: Image.Image, angle_deg: float) -> Image.Image:
     """Наклон по градусам с обрезкой краёв, чтобы не было пустых углов."""
@@ -200,12 +225,13 @@ def adjust_shadows_highlights(img: Image.Image, shadows_val: float, highlights_v
     return Image.fromarray(np.clip(arr * 255.0, 0.0, 255.0).astype(np.uint8), mode="RGB")
 
 
-def apply_warmth(img: Image.Image, warmth_delta: float) -> Image.Image:
-    """Аналог ползунка Тепло."""
-    if abs(warmth_delta) < 0.001:
+def apply_warmth_and_tint(img: Image.Image, warmth_delta: float, tint_delta: float = 0.0) -> Image.Image:
+    """Аналог ползунков Тепло и Оттенок."""
+    if abs(warmth_delta) < 0.001 and abs(tint_delta) < 0.001:
         return img
     arr = np.array(img, dtype=np.float32)
     arr[:, :, 0] = np.clip(arr[:, :, 0] * (1.0 + warmth_delta), 0, 255)
+    arr[:, :, 1] = np.clip(arr[:, :, 1] * (1.0 + tint_delta), 0, 255)
     arr[:, :, 2] = np.clip(arr[:, :, 2] * (1.0 - warmth_delta), 0, 255)
     return Image.fromarray(arr.astype(np.uint8), mode="RGB")
 
@@ -239,10 +265,10 @@ def apply_filter_preset(img: Image.Image, filter_name: str, intensity_pct: int) 
     filtered = img.copy()
     if filter_name == "golden":
         filtered = ImageEnhance.Color(filtered).enhance(1.08)
-        filtered = apply_warmth(filtered, 0.05)
+        filtered = apply_warmth_and_tint(filtered, 0.05, 0.01)
     elif filter_name == "cold_light":
         filtered = ImageEnhance.Brightness(filtered).enhance(1.04)
-        filtered = apply_warmth(filtered, -0.05)
+        filtered = apply_warmth_and_tint(filtered, -0.05, -0.01)
     elif filter_name == "dramatic":
         filtered = ImageEnhance.Contrast(filtered).enhance(1.16)
         filtered = ImageEnhance.Color(filtered).enhance(0.90)
@@ -251,7 +277,7 @@ def apply_filter_preset(img: Image.Image, filter_name: str, intensity_pct: int) 
         filtered = ImageEnhance.Brightness(filtered).enhance(1.04)
     elif filter_name == "warm_contrast":
         filtered = ImageEnhance.Contrast(filtered).enhance(1.10)
-        filtered = apply_warmth(filtered, 0.03)
+        filtered = apply_warmth_and_tint(filtered, 0.03, 0.0)
     elif filter_name == "bright_cool":
         filtered = ImageEnhance.Brightness(filtered).enhance(1.08)
         filtered = ImageEnhance.Color(filtered).enhance(0.96)
@@ -272,27 +298,33 @@ def apply_visual_uniqueness(img: Image.Image) -> Image.Image:
     """Полный визуальный проход: автоулучшение/наклон/ползунки/фильтр."""
     out = img.convert("RGB")
 
-    # Автоматическое улучшение (как кнопка в редакторе) с шансом 40%
+    # Асимметричный микро-кроп с возвратом к исходному размеру
+    w, h = out.size
+    left_crop = random.randint(1, max(2, int(w * 0.025)))
+    right_crop = random.randint(1, max(2, int(w * 0.025)))
+    top_crop = random.randint(1, max(2, int(h * 0.025)))
+    bottom_crop = random.randint(1, max(2, int(h * 0.025)))
+    if w - (left_crop + right_crop) > 32 and h - (top_crop + bottom_crop) > 32:
+        out = out.crop((left_crop, top_crop, w - right_crop, h - bottom_crop)).resize(
+            (w, h), Image.Resampling.LANCZOS
+        )
+
     if random.random() < 0.4:
         out = ImageOps.autocontrast(out, cutoff=random.randint(0, 1))
 
-    # Небольшой наклон
-    angle = random.uniform(0.3, 1.4) * random.choice([-1, 1])
+    angle = random.uniform(0.35, 1.5) * random.choice([-1, 1])
     out = safe_rotate_and_crop(out, angle)
 
-    # Ползунки настроек
-    out = ImageEnhance.Brightness(out).enhance(1.0 + random.uniform(-0.04, 0.04))
-    out = ImageEnhance.Contrast(out).enhance(1.0 + random.uniform(-0.05, 0.06))
-    out = ImageEnhance.Color(out).enhance(1.0 + random.uniform(-0.04, 0.05))
-    out = ImageEnhance.Sharpness(out).enhance(1.0 + random.uniform(-0.04, 0.07))
-    out = adjust_shadows_highlights(out, random.uniform(-8.0, 8.0), random.uniform(-8.0, 8.0))
-    out = apply_warmth(out, random.uniform(-0.025, 0.025))
+    out = ImageEnhance.Brightness(out).enhance(1.0 + random.uniform(-0.045, 0.045))
+    out = ImageEnhance.Contrast(out).enhance(1.0 + random.uniform(-0.055, 0.065))
+    out = ImageEnhance.Color(out).enhance(1.0 + random.uniform(-0.045, 0.055))
+    out = ImageEnhance.Sharpness(out).enhance(1.0 + random.uniform(-0.045, 0.075))
+    out = adjust_shadows_highlights(out, random.uniform(-9.0, 9.0), random.uniform(-9.0, 9.0))
+    out = apply_warmth_and_tint(out, random.uniform(-0.03, 0.03), random.uniform(-0.015, 0.015))
 
-    # Мягкая виньетка
-    if random.random() < 0.5:
-        out = apply_soft_vignette(out, random.randint(-10, 10))
+    if random.random() < 0.55:
+        out = apply_soft_vignette(out, random.randint(-11, 11))
 
-    # Фильтр с умеренной интенсивностью
     filters = [
         "golden",
         "cold_light",
@@ -303,63 +335,133 @@ def apply_visual_uniqueness(img: Image.Image) -> Image.Image:
         "ray",
         "perforation",
     ]
-    out = apply_filter_preset(out, random.choice(filters), random.randint(25, 55))
+    out = apply_filter_preset(out, random.choice(filters), random.randint(25, 58))
     return out
 
 
 # =====================================================================
-# --- ЦИФРОВАЯ УНИКАЛИЗАЦИЯ ---
+# --- 3 РАЗНЫХ ПРИНЦИПА ЦИФРОВОЙ УНИКАЛИЗАЦИИ ---
 # =====================================================================
-def apply_digital_uniqueness(img: Image.Image, variant_idx: int) -> bytes:
-    """Меняет разрешение, пиксели, параметры JPEG и EXIF."""
+def digital_principle_1_noise_lanczos(img: Image.Image) -> bytes:
+    """Принцип 1: LANCZOS + тонкий пиксельный шум + subsampling 4:4:4."""
     w, h = img.size
-    dw = random.choice([-2, -1, 1, 2])
-    dh = random.choice([-2, -1, 1, 2])
-    resized = img.resize((max(16, w + dw), max(16, h + dh)), Image.Resampling.LANCZOS)
+    dw = random.choice([-3, -2, -1, 1, 2, 3])
+    dh = random.choice([-3, -2, -1, 1, 2, 3])
+    out = img.resize((max(16, w + dw), max(16, h + dh)), Image.Resampling.LANCZOS)
 
-    mode_type = variant_idx % 4
-    quality = random.randint(84, 94)
-    subsampling = 0
+    arr = np.array(out, dtype=np.int16)
+    noise = np.random.randint(-4, 5, size=arr.shape, dtype=np.int16)
+    out = Image.fromarray(np.clip(arr + noise, 0, 255).astype(np.uint8), mode="RGB")
 
-    if mode_type == 0:
-        arr = np.array(resized, dtype=np.int16)
-        noise = np.random.randint(-3, 4, size=arr.shape, dtype=np.int16)
-        resized = Image.fromarray(np.clip(arr + noise, 0, 255).astype(np.uint8), mode="RGB")
-        quality = random.randint(84, 90)
-    elif mode_type == 1:
-        arr = np.array(resized, dtype=np.int16)
-        noise = np.random.randint(-2, 3, size=arr.shape, dtype=np.int16)
-        resized = Image.fromarray(np.clip(arr + noise, 0, 255).astype(np.uint8), mode="RGB")
-        quality = random.randint(88, 93)
-    elif mode_type == 2:
-        resized = resized.convert("YCbCr").convert("RGB")
-        quality = random.randint(90, 95)
-    else:
-        temp_buf = io.BytesIO()
-        resized.save(temp_buf, format="JPEG", quality=89, subsampling=0)
-        temp_buf.seek(0)
-        resized = Image.open(temp_buf).convert("RGB")
-        quality = random.randint(86, 92)
-
-    exif_bytes = generate_random_exif()
-    out_buf = io.BytesIO()
+    quality = random.randint(85, 91)
+    exif_bytes = generate_random_exif(profile_id=0)
+    buf = io.BytesIO()
     save_kwargs = {
         "format": "JPEG",
         "quality": quality,
-        "subsampling": subsampling,
+        "subsampling": 0,
         "optimize": True,
+        "progressive": False,
     }
     if exif_bytes:
         save_kwargs["exif"] = exif_bytes
 
     try:
-        resized.save(out_buf, **save_kwargs)
+        out.save(buf, **save_kwargs)
     except Exception:
         save_kwargs.pop("exif", None)
-        resized.save(out_buf, **save_kwargs)
+        out.save(buf, **save_kwargs)
+    buf.seek(0)
+    return buf.read()
 
-    out_buf.seek(0)
-    return out_buf.read()
+
+def digital_principle_2_ycbcr_bicubic(img: Image.Image) -> bytes:
+    """Принцип 2: BICUBIC + конвертация через YCbCr + subsampling 4:2:2."""
+    w, h = img.size
+    dw = random.choice([-3, -2, -1, 1, 2, 3])
+    dh = random.choice([-3, -2, -1, 1, 2, 3])
+    out = img.resize((max(16, w + dw), max(16, h + dh)), Image.Resampling.BICUBIC)
+    out = out.convert("YCbCr").convert("RGB")
+
+    quality = random.randint(88, 94)
+    exif_bytes = generate_random_exif(profile_id=1)
+    buf = io.BytesIO()
+    save_kwargs = {
+        "format": "JPEG",
+        "quality": quality,
+        "subsampling": 1,
+        "optimize": False,
+        "progressive": False,
+    }
+    if exif_bytes:
+        save_kwargs["exif"] = exif_bytes
+
+    try:
+        out.save(buf, **save_kwargs)
+    except Exception:
+        save_kwargs.pop("exif", None)
+        out.save(buf, **save_kwargs)
+    buf.seek(0)
+    return buf.read()
+
+
+def digital_principle_3_reencode_progressive(img: Image.Image) -> bytes:
+    """Принцип 3: промежуточное JPEG-пересжатие + HAMMING + progressive JPEG."""
+    w, h = img.size
+    dw = random.choice([-3, -2, -1, 1, 2, 3])
+    dh = random.choice([-3, -2, -1, 1, 2, 3])
+    out = img.resize((max(16, w + dw), max(16, h + dh)), Image.Resampling.HAMMING)
+
+    temp_buf = io.BytesIO()
+    out.save(temp_buf, format="JPEG", quality=random.randint(84, 90), subsampling=2)
+    temp_buf.seek(0)
+    with Image.open(temp_buf) as reopened:
+        out = reopened.convert("RGB")
+
+    quality = random.randint(86, 93)
+    exif_bytes = generate_random_exif(profile_id=2)
+    buf = io.BytesIO()
+    save_kwargs = {
+        "format": "JPEG",
+        "quality": quality,
+        "subsampling": 0,
+        "optimize": True,
+        "progressive": True,
+    }
+    if exif_bytes:
+        save_kwargs["exif"] = exif_bytes
+
+    try:
+        out.save(buf, **save_kwargs)
+    except Exception:
+        save_kwargs.pop("exif", None)
+        out.save(buf, **save_kwargs)
+    buf.seek(0)
+    return buf.read()
+
+
+DIGITAL_METHODS = [
+    (0, digital_principle_1_noise_lanczos),
+    (1, digital_principle_2_ycbcr_bicubic),
+    (2, digital_principle_3_reencode_progressive),
+]
+
+
+def build_balanced_method_schedule(total_items: int) -> list[tuple[int, callable]]:
+    """
+    Равномерно распределяет 3 цифровых принципа по всем выходным фото
+    и перемешивает порядок.
+    """
+    if total_items <= 0:
+        return []
+    num_methods = len(DIGITAL_METHODS)
+    base_count, remainder = divmod(total_items, num_methods)
+    schedule: list[tuple[int, callable]] = []
+    for idx, pair in enumerate(DIGITAL_METHODS):
+        count = base_count + (1 if idx < remainder else 0)
+        schedule.extend([pair] * count)
+    random.shuffle(schedule)
+    return schedule
 
 
 # =====================================================================
@@ -369,27 +471,38 @@ async def run_uniqueness_job(raw_images: list[bytes], copies: int, chat_id: int,
     zip_buffer = io.BytesIO()
     used_names: set[str] = set()
     saved_count = 0
-    archive_filename = f"{generate_random_id(7)}.zip"
+    archive_filename = generate_random_archive_name()
 
-    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-        for raw_bytes in raw_images:
-            try:
-                with Image.open(io.BytesIO(raw_bytes)) as opened:
-                    base_img = ImageOps.exif_transpose(opened).convert("RGB")
+    decoded_images: list[Image.Image] = []
+    for raw_bytes in raw_images:
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as opened:
+                decoded_images.append(ImageOps.exif_transpose(opened).convert("RGB"))
+        except Exception as exc:
+            print(f"Ошибка при чтении фото: {exc}")
 
-                for _ in range(copies):
+    total_planned = len(decoded_images) * copies
+    method_schedule = build_balanced_method_schedule(total_planned)
+    schedule_idx = 0
+
+    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
+        for base_img in decoded_images:
+            for _ in range(copies):
+                try:
                     vis_img = apply_visual_uniqueness(base_img)
-                    jpg_bytes = apply_digital_uniqueness(vis_img, saved_count)
+                    method_id, method_fn = method_schedule[schedule_idx]
+                    schedule_idx += 1
+                    jpg_bytes = method_fn(vis_img)
 
-                    file_id_name = generate_random_id(7)
-                    while file_id_name in used_names:
-                        file_id_name = generate_random_id(7)
-                    used_names.add(file_id_name)
+                    file_name = generate_name_for_method(method_id)
+                    while file_name in used_names:
+                        file_name = generate_name_for_method(method_id)
+                    used_names.add(file_name)
 
-                    zf.writestr(f"{file_id_name}.jpg", jpg_bytes)
+                    zip_file.writestr(file_name, jpg_bytes)
                     saved_count += 1
-            except Exception as exc:
-                print(f"Ошибка при обработке изображения: {exc}")
+                except Exception as exc:
+                    print(f"Ошибка при обработке копии: {exc}")
 
     zip_buffer.seek(0)
     if saved_count > 0:
@@ -397,7 +510,10 @@ async def run_uniqueness_job(raw_images: list[bytes], copies: int, chat_id: int,
         await bot.send_document(
             chat_id=chat_id,
             document=doc,
-            caption=f"✅ Готово! Копий: <b>{saved_count}</b>\nРандомные имена + визуал + новые метаданные.",
+            caption=(
+                f"✅ Готово! Копий: <b>{saved_count}</b>\n"
+                f"Разные подписи по методам + визуал + 3 цифровых принципа + EXIF."
+            ),
             parse_mode="HTML",
         )
         try:
