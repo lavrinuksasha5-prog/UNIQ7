@@ -3,7 +3,6 @@ import io
 import math
 import os
 import random
-import re
 import uuid
 import zipfile
 from datetime import datetime, timedelta
@@ -17,11 +16,46 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("BOT_TOKEN")
+MAX_COPIES_PER_PHOTO = 50  # Защита от случайного огромного числа в подписи
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 album_buffer = {}
+
+
+# =====================================================================
+# --- РАНДОМНЫЕ НАЗВАНИЯ ФАЙЛОВ И АРХИВА ---
+# =====================================================================
+def generate_random_name(length: int | None = None) -> str:
+    """Генерирует полностью случайное имя файла/архива."""
+    prefixes = [
+        "img", "pic", "shot", "frame", "snap", "raw", "media", "asset",
+        "file", "item", "unit", "pack", "drop", "set", "v", "id"
+    ]
+    chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+    rand_len = length if length is not None else random.randint(7, 13)
+    body = "".join(random.choices(chars, k=rand_len))
+    if random.random() < 0.65:
+        prefix = random.choice(prefixes)
+        sep = random.choice(["_", "-", ""])
+        return f"{prefix}{sep}{body}"
+    return body
+
+
+def parse_copies_from_caption(raw_caption: str | None) -> int:
+    """Достаёт количество копий из подписи (например 'Н 10' -> 10), иначе 1."""
+    text = (raw_caption or "").strip()
+    if not text:
+        return 1
+
+    import re
+    match = re.search(r"(\d+)\s*$", text)
+    if match:
+        copies_num = int(match.group(1))
+        if copies_num >= 1:
+            return min(copies_num, MAX_COPIES_PER_PHOTO)
+    return 1
 
 
 # =====================================================================
@@ -264,14 +298,15 @@ def apply_digital_uniqueness(img: Image.Image, preset: str) -> bytes:
 # =====================================================================
 # --- ОБРАБОТКА ФОТО И АЛЬБОМОВ ---
 # =====================================================================
-async def process_album(messages, base_name, chat_id, msg_to_edit):
+async def process_album(messages, copies_per_photo: int, chat_id: int, msg_to_edit: Message):
     presets = ["affku", "wizard", "clicklead", "custom"]
     zip_buffer = io.BytesIO()
-    count = 0
-    safe_base = re.sub(r"[^\w\s\-]", "_", base_name).strip() or "Uniq"
+    total_saved = 0
+    used_names = set()
+    archive_name = f"{generate_random_name(9)}.zip"
 
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
-        for i, message in enumerate(messages):
+        for message in messages:
             try:
                 photo = message.photo[-1]
                 file = await bot.get_file(photo.file_id)
@@ -281,21 +316,30 @@ async def process_album(messages, base_name, chat_id, msg_to_edit):
                 with Image.open(io.BytesIO(raw_bytes)) as opened:
                     original_img = ImageOps.exif_transpose(opened).convert("RGB")
 
-                vis_img = apply_visual_uniqueness(original_img)
-                final_bytes = apply_digital_uniqueness(vis_img, presets[i % len(presets)])
+                for _ in range(copies_per_photo):
+                    vis_img = apply_visual_uniqueness(original_img)
+                    final_bytes = apply_digital_uniqueness(
+                        vis_img,
+                        presets[total_saved % len(presets)],
+                    )
 
-                zip_file.writestr(f"{safe_base}_{i + 1}.jpg", final_bytes)
-                count += 1
+                    rand_file_name = generate_random_name()
+                    while rand_file_name in used_names:
+                        rand_file_name = generate_random_name()
+                    used_names.add(rand_file_name)
+
+                    zip_file.writestr(f"{rand_file_name}.jpg", final_bytes)
+                    total_saved += 1
             except Exception as e:
                 print(f"Ошибка обработки фото: {e}")
 
     zip_buffer.seek(0)
-    if count > 0:
-        document = BufferedInputFile(zip_buffer.read(), filename=f"{safe_base}.zip")
+    if total_saved > 0:
+        document = BufferedInputFile(zip_buffer.read(), filename=archive_name)
         await bot.send_document(
             chat_id=chat_id,
             document=document,
-            caption=f"✅ Готово! {count} уникальных фото в архиве.\n(Визуал + Случайные метаданные)",
+            caption=f"✅ Готово! {total_saved} уникальных фото в архиве.\n(Рандомные имена + Визуал + EXIF)",
         )
         try:
             await msg_to_edit.delete()
@@ -309,21 +353,24 @@ async def finalize_album(group_id, chat_id, msg_to_edit):
     await asyncio.sleep(2)
     if group_id in album_buffer:
         messages = album_buffer.pop(group_id)
-        base_name = messages[0].caption or "Uniq"
-        await process_album(messages, base_name, chat_id, msg_to_edit)
+        copies = parse_copies_from_caption(messages[0].caption)
+        await process_album(messages, copies, chat_id, msg_to_edit)
 
 
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
-    await message.answer("Привет! Кинь фото или альбом с подписью — верну архив с уникализированными фото.")
+    await message.answer(
+        "Привет! Кинь фото или альбом (можно указать число копий в подписи, например <code>10</code>) — верну архив с рандомными названиями и уникальными копиями.",
+        parse_mode="HTML",
+    )
 
 
 @dp.message(F.photo)
 async def handle_unique_photo(message: Message):
     if not message.media_group_id:
-        caption = message.caption or "Photo"
-        msg = await message.reply("⚙️ Уникализирую фото...")
-        await process_album([message], caption, message.chat.id, msg)
+        copies = parse_copies_from_caption(message.caption)
+        msg = await message.reply(f"⚙️ Уникализирую ({copies} шт.)...")
+        await process_album([message], copies, message.chat.id, msg)
         return
 
     group_id = message.media_group_id
