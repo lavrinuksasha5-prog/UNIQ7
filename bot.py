@@ -11,25 +11,101 @@ import numpy as np
 import piexif
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import (
-    BufferedInputFile,
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-)
+from aiogram.types import BufferedInputFile, Message
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
 # --- НАСТРОЙКИ ---
 TOKEN = os.getenv("BOT_TOKEN")
-MIN_COPIES = 1
+DEFAULT_COPIES = 1
 MAX_COPIES = 30
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 album_buffer: dict[str, list[Message]] = {}
-pending_jobs: dict[int, dict] = {}
+
+
+# =====================================================================
+# --- ЗАМЕНА БУКВ: ЛАТИНИЦА <-> КИРИЛЛИЦА (ГОМОГЛИФЫ) ---
+# =====================================================================
+LATIN_TO_CYRILLIC = {
+    "A": "А", "a": "а",
+    "B": "В",
+    "C": "С", "c": "с",
+    "E": "Е", "e": "е",
+    "H": "Н",
+    "I": "І", "i": "і",
+    "J": "Ј", "j": "ј",
+    "K": "К", "k": "к",
+    "M": "М",
+    "O": "О", "o": "о",
+    "P": "Р", "p": "р",
+    "S": "Ѕ", "s": "ѕ",
+    "T": "Т",
+    "X": "Х", "x": "х",
+    "y": "у",
+}
+
+CYRILLIC_TO_LATIN = {
+    "А": "A", "а": "a",
+    "В": "B",
+    "С": "C", "с": "c",
+    "Е": "E", "е": "e",
+    "Н": "H",
+    "І": "I", "і": "i",
+    "Ј": "J", "ј": "j",
+    "К": "K", "к": "k",
+    "М": "M",
+    "О": "O", "о": "o",
+    "Р": "P", "р": "p",
+    "Ѕ": "S", "ѕ": "s",
+    "Т": "T",
+    "Х": "X", "х": "x",
+    "у": "y",
+}
+
+
+def homoglyph_swap_name(name: str) -> str:
+    """
+    Меняет латинские буквы на похожие кириллические и кириллические на похожие латинские.
+    Старается затронуть хотя бы часть подходящих букв, чтобы имя реально изменилось.
+    """
+    candidates = []
+    for idx, ch in enumerate(name):
+        if ch in LATIN_TO_CYRILLIC:
+            candidates.append((idx, LATIN_TO_CYRILLIC[ch]))
+        elif ch in CYRILLIC_TO_LATIN:
+            candidates.append((idx, CYRILLIC_TO_LATIN[ch]))
+
+    if not candidates:
+        return name
+
+    # Меняем от половины до всех доступных букв-кандидатов
+    num_to_swap = random.randint(max(1, len(candidates) // 2), len(candidates))
+    chosen_indices = set(idx for idx, _ in random.sample(candidates, num_to_swap))
+
+    chars = list(name)
+    for idx, ch in enumerate(chars):
+        if idx in chosen_indices:
+            if ch in LATIN_TO_CYRILLIC:
+                chars[idx] = LATIN_TO_CYRILLIC[ch]
+            elif ch in CYRILLIC_TO_LATIN:
+                chars[idx] = CYRILLIC_TO_LATIN[ch]
+
+    return "".join(chars)
+
+
+def process_names_list(raw_text: str) -> str:
+    """Обрабатывает многострочный список имён."""
+    lines = raw_text.splitlines()
+    result_lines = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            result_lines.append("")
+            continue
+        result_lines.append(homoglyph_swap_name(stripped))
+    return "\n".join(result_lines)
 
 
 # =====================================================================
@@ -56,39 +132,25 @@ def generate_name_for_method(method_id: int) -> str:
 
 
 def generate_random_archive_name() -> str:
-    """Генерирует случайное имя ZIP-архива в одном из трёх форматов."""
+    """Генерирует случайное имя ZIP-архива."""
     return f"{generate_name_for_method(random.randint(0, 2)).rsplit('.', 1)[0]}.zip"
 
 
-def extract_copies_from_text(text: str | None) -> int | None:
-    """Извлекает число копий из подписи или сообщения (от 1 до MAX_COPIES)."""
-    if not text:
-        return None
-    cleaned = text.strip()
+def extract_copies_from_caption(caption: str | None) -> int:
+    """По умолчанию 1 копия; если в подписи явное число 1..MAX_COPIES — берёт его."""
+    if not caption:
+        return DEFAULT_COPIES
+    cleaned = caption.strip()
     if cleaned.isdigit():
         val = int(cleaned)
-        if MIN_COPIES <= val <= MAX_COPIES:
+        if 1 <= val <= MAX_COPIES:
             return val
     parts = cleaned.split()
     if parts and parts[-1].isdigit():
         val = int(parts[-1])
-        if MIN_COPIES <= val <= MAX_COPIES:
+        if 1 <= val <= MAX_COPIES:
             return val
-    return None
-
-
-def copies_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="1", callback_data="copies:1"),
-                InlineKeyboardButton(text="5", callback_data="copies:5"),
-                InlineKeyboardButton(text="10", callback_data="copies:10"),
-                InlineKeyboardButton(text="20", callback_data="copies:20"),
-                InlineKeyboardButton(text="30", callback_data="copies:30"),
-            ]
-        ]
-    )
+    return DEFAULT_COPIES
 
 
 # =====================================================================
@@ -180,10 +242,10 @@ def generate_random_exif(profile_id: int = 0) -> bytes:
 
 
 # =====================================================================
-# --- ВИЗУАЛЬНАЯ УНИКАЛИЗАЦИЯ ---
+# --- ВИЗУАЛЬНАЯ УНИКАЛИЗАЦИЯ (БЕРЕЖНО ПОД АВАТАРКИ + ЗАМЕТНЫЙ ЭФФЕКТ) ---
 # =====================================================================
 def safe_rotate_and_crop(img: Image.Image, angle_deg: float) -> Image.Image:
-    """Наклон по градусам с обрезкой краёв, чтобы не было пустых углов."""
+    """Минимальный наклон с кропом без пустых углов, чтобы не резать края аватарки."""
     if abs(angle_deg) < 0.05:
         return img
 
@@ -200,7 +262,7 @@ def safe_rotate_and_crop(img: Image.Image, angle_deg: float) -> Image.Image:
         return img
 
     aspect = w / h
-    max_w = min(w / denom1, h / denom2) * 0.98
+    max_w = min(w / denom1, h / denom2) * 0.99
     new_w = max(16, int(max_w))
     new_h = max(16, int(round(new_w / aspect)))
 
@@ -214,7 +276,6 @@ def safe_rotate_and_crop(img: Image.Image, angle_deg: float) -> Image.Image:
 
 
 def adjust_shadows_highlights(img: Image.Image, shadows_val: float, highlights_val: float) -> Image.Image:
-    """Аналог ползунков Тени и Выделение."""
     if shadows_val == 0 and highlights_val == 0:
         return img
     arr = np.array(img, dtype=np.float32) / 255.0
@@ -226,7 +287,6 @@ def adjust_shadows_highlights(img: Image.Image, shadows_val: float, highlights_v
 
 
 def apply_warmth_and_tint(img: Image.Image, warmth_delta: float, tint_delta: float = 0.0) -> Image.Image:
-    """Аналог ползунков Тепло и Оттенок."""
     if abs(warmth_delta) < 0.001 and abs(tint_delta) < 0.001:
         return img
     arr = np.array(img, dtype=np.float32)
@@ -237,19 +297,18 @@ def apply_warmth_and_tint(img: Image.Image, warmth_delta: float, tint_delta: flo
 
 
 def apply_soft_vignette(img: Image.Image, strength_pct: int) -> Image.Image:
-    """Мягкая виньетка (чтобы не затемнять углы в чёрное)."""
     if strength_pct == 0:
         return img
     w, h = img.size
     mask = Image.new("L", (w, h), 0)
     draw = ImageDraw.Draw(mask)
-    pad_x = max(1, int(w * 0.12))
-    pad_y = max(1, int(h * 0.12))
+    pad_x = max(1, int(w * 0.14))
+    pad_y = max(1, int(h * 0.14))
     draw.ellipse((-pad_x, -pad_y, w + pad_x, h + pad_y), fill=255)
     mask = mask.filter(ImageFilter.GaussianBlur(radius=max(1, min(w, h) // 8)))
     edge_mask = ImageOps.invert(mask)
 
-    factor = min(0.14, abs(strength_pct) / 100.0)
+    factor = min(0.18, abs(strength_pct) / 100.0)
     overlay_color = (0, 0, 0) if strength_pct > 0 else (255, 255, 255)
     overlay = Image.new("RGB", (w, h), overlay_color)
     alpha = edge_mask.point(lambda p: int(p * factor))
@@ -257,74 +316,78 @@ def apply_soft_vignette(img: Image.Image, strength_pct: int) -> Image.Image:
 
 
 def apply_filter_preset(img: Image.Image, filter_name: str, intensity_pct: int) -> Image.Image:
-    """Фильтры с регулируемой интенсивностью (0..100)."""
     intensity = max(0.0, min(1.0, intensity_pct / 100.0))
     if intensity <= 0.0:
         return img
 
     filtered = img.copy()
     if filter_name == "golden":
-        filtered = ImageEnhance.Color(filtered).enhance(1.08)
-        filtered = apply_warmth_and_tint(filtered, 0.05, 0.01)
+        filtered = ImageEnhance.Color(filtered).enhance(1.14)
+        filtered = apply_warmth_and_tint(filtered, 0.08, 0.02)
     elif filter_name == "cold_light":
-        filtered = ImageEnhance.Brightness(filtered).enhance(1.04)
-        filtered = apply_warmth_and_tint(filtered, -0.05, -0.01)
-    elif filter_name == "dramatic":
-        filtered = ImageEnhance.Contrast(filtered).enhance(1.16)
-        filtered = ImageEnhance.Color(filtered).enhance(0.90)
-    elif filter_name == "calm":
-        filtered = ImageEnhance.Contrast(filtered).enhance(0.94)
-        filtered = ImageEnhance.Brightness(filtered).enhance(1.04)
-    elif filter_name == "warm_contrast":
-        filtered = ImageEnhance.Contrast(filtered).enhance(1.10)
-        filtered = apply_warmth_and_tint(filtered, 0.03, 0.0)
-    elif filter_name == "bright_cool":
-        filtered = ImageEnhance.Brightness(filtered).enhance(1.08)
-        filtered = ImageEnhance.Color(filtered).enhance(0.96)
-    elif filter_name == "ray":
         filtered = ImageEnhance.Brightness(filtered).enhance(1.06)
-        filtered = filtered.filter(ImageFilter.GaussianBlur(radius=0.4))
+        filtered = apply_warmth_and_tint(filtered, -0.08, -0.02)
+    elif filter_name == "dramatic":
+        filtered = ImageEnhance.Contrast(filtered).enhance(1.24)
+        filtered = ImageEnhance.Color(filtered).enhance(0.84)
+    elif filter_name == "calm":
+        filtered = ImageEnhance.Contrast(filtered).enhance(0.90)
+        filtered = ImageEnhance.Brightness(filtered).enhance(1.06)
+    elif filter_name == "warm_contrast":
+        filtered = ImageEnhance.Contrast(filtered).enhance(1.16)
+        filtered = apply_warmth_and_tint(filtered, 0.06, 0.01)
+    elif filter_name == "bright_cool":
+        filtered = ImageEnhance.Brightness(filtered).enhance(1.12)
+        filtered = ImageEnhance.Color(filtered).enhance(0.92)
+    elif filter_name == "ray":
+        filtered = ImageEnhance.Brightness(filtered).enhance(1.10)
+        filtered = filtered.filter(ImageFilter.GaussianBlur(radius=0.5))
     elif filter_name == "perforation":
-        filtered = ImageEnhance.Color(filtered).enhance(0.88)
-        filtered = ImageEnhance.Contrast(filtered).enhance(1.06)
+        filtered = ImageEnhance.Color(filtered).enhance(0.82)
+        filtered = ImageEnhance.Contrast(filtered).enhance(1.12)
         arr = np.array(filtered, dtype=np.int16)
-        noise = np.random.randint(-3, 4, size=arr.shape, dtype=np.int16)
+        noise = np.random.randint(-4, 5, size=arr.shape, dtype=np.int16)
         filtered = Image.fromarray(np.clip(arr + noise, 0, 255).astype(np.uint8), mode="RGB")
 
     return Image.blend(img, filtered, intensity)
 
 
 def apply_visual_uniqueness(img: Image.Image) -> Image.Image:
-    """Полный визуальный проход: автоулучшение/наклон/ползунки/фильтр."""
+    """
+    Визуальная уникализация с минимальной потерей краёв (под аватарки в ТГ),
+    но с ощутимыми глазу отличиями по тону, контрасту и фильтрам.
+    """
     out = img.convert("RGB")
 
-    # Асимметричный микро-кроп с возвратом к исходному размеру
+    # 1. Очень деликатный микро-кроп (до ~1%), чтобы сохранить края и углы
     w, h = out.size
-    left_crop = random.randint(1, max(2, int(w * 0.025)))
-    right_crop = random.randint(1, max(2, int(w * 0.025)))
-    top_crop = random.randint(1, max(2, int(h * 0.025)))
-    bottom_crop = random.randint(1, max(2, int(h * 0.025)))
-    if w - (left_crop + right_crop) > 32 and h - (top_crop + bottom_crop) > 32:
-        out = out.crop((left_crop, top_crop, w - right_crop, h - bottom_crop)).resize(
-            (w, h), Image.Resampling.LANCZOS
-        )
+    left_crop = random.randint(0, max(1, int(w * 0.01)))
+    right_crop = random.randint(0, max(1, int(w * 0.01)))
+    top_crop = random.randint(0, max(1, int(h * 0.01)))
+    bottom_crop = random.randint(0, max(1, int(h * 0.01)))
+    if (left_crop + right_crop + top_crop + bottom_crop) > 0:
+        if w - (left_crop + right_crop) > 32 and h - (top_crop + bottom_crop) > 32:
+            out = out.crop((left_crop, top_crop, w - right_crop, h - bottom_crop)).resize(
+                (w, h), Image.Resampling.LANCZOS
+            )
 
-    if random.random() < 0.4:
-        out = ImageOps.autocontrast(out, cutoff=random.randint(0, 1))
-
-    angle = random.uniform(0.35, 1.5) * random.choice([-1, 1])
+    # 2. Мягкий наклон (0.25° - 0.9°), чтобы не съедать углы на аватарке
+    angle = random.uniform(0.25, 0.9) * random.choice([-1, 1])
     out = safe_rotate_and_crop(out, angle)
 
-    out = ImageEnhance.Brightness(out).enhance(1.0 + random.uniform(-0.045, 0.045))
-    out = ImageEnhance.Contrast(out).enhance(1.0 + random.uniform(-0.055, 0.065))
-    out = ImageEnhance.Color(out).enhance(1.0 + random.uniform(-0.045, 0.055))
-    out = ImageEnhance.Sharpness(out).enhance(1.0 + random.uniform(-0.045, 0.075))
-    out = adjust_shadows_highlights(out, random.uniform(-9.0, 9.0), random.uniform(-9.0, 9.0))
-    out = apply_warmth_and_tint(out, random.uniform(-0.03, 0.03), random.uniform(-0.015, 0.015))
+    # 3. Заметная, но чистая коррекция параметров
+    out = ImageEnhance.Brightness(out).enhance(1.0 + random.uniform(-0.07, 0.07))
+    out = ImageEnhance.Contrast(out).enhance(1.0 + random.uniform(-0.08, 0.10))
+    out = ImageEnhance.Color(out).enhance(1.0 + random.uniform(-0.08, 0.10))
+    out = ImageEnhance.Sharpness(out).enhance(1.0 + random.uniform(-0.06, 0.12))
+    out = adjust_shadows_highlights(out, random.uniform(-14.0, 14.0), random.uniform(-14.0, 14.0))
+    out = apply_warmth_and_tint(out, random.uniform(-0.05, 0.05), random.uniform(-0.025, 0.025))
 
-    if random.random() < 0.55:
-        out = apply_soft_vignette(out, random.randint(-11, 11))
+    # 4. Мягкая виньетка
+    if random.random() < 0.65:
+        out = apply_soft_vignette(out, random.randint(-15, 15))
 
+    # 5. Фильтр с заметной интенсивностью (45..80%)
     filters = [
         "golden",
         "cold_light",
@@ -335,7 +398,7 @@ def apply_visual_uniqueness(img: Image.Image) -> Image.Image:
         "ray",
         "perforation",
     ]
-    out = apply_filter_preset(out, random.choice(filters), random.randint(25, 58))
+    out = apply_filter_preset(out, random.choice(filters), random.randint(45, 80))
     return out
 
 
@@ -448,10 +511,7 @@ DIGITAL_METHODS = [
 
 
 def build_balanced_method_schedule(total_items: int) -> list[tuple[int, callable]]:
-    """
-    Равномерно распределяет 3 цифровых принципа по всем выходным фото
-    и перемешивает порядок.
-    """
+    """Равномерно распределяет 3 цифровых принципа по всем выходным фото."""
     if total_items <= 0:
         return []
     num_methods = len(DIGITAL_METHODS)
@@ -511,8 +571,8 @@ async def run_uniqueness_job(raw_images: list[bytes], copies: int, chat_id: int,
             chat_id=chat_id,
             document=doc,
             caption=(
-                f"✅ Готово! Копий: <b>{saved_count}</b>\n"
-                f"Разные подписи по методам + визуал + 3 цифровых принципа + EXIF."
+                f"✅ Готово! Фото: <b>{saved_count}</b>\n"
+                f"3 цифровых принципа + разные подписи + визуал + новые EXIF."
             ),
             parse_mode="HTML",
         )
@@ -543,21 +603,10 @@ async def finalize_album_collect(group_id: str, chat_id: int, prompt_msg: Messag
     if not messages:
         return
 
-    caption_copies = extract_copies_from_text(messages[0].caption)
-    if caption_copies is not None:
-        await prompt_msg.edit_text(f"⚙️ Делаю <b>{caption_copies}</b> уникальных копий...", parse_mode="HTML")
-        raw_images = await download_messages_bytes(messages)
-        await run_uniqueness_job(raw_images, caption_copies, chat_id, prompt_msg)
-    else:
-        pending_jobs[chat_id] = {
-            "messages": messages,
-            "prompt_msg": prompt_msg,
-        }
-        await prompt_msg.edit_text(
-            f"Сколько сделать копий для каждого фото? Введите число от <b>{MIN_COPIES}</b> до <b>{MAX_COPIES}</b> или выберите кнопку:",
-            parse_mode="HTML",
-            reply_markup=copies_keyboard(),
-        )
+    copies = extract_copies_from_caption(messages[0].caption)
+    await prompt_msg.edit_text("⚙️ Уникализирую...")
+    raw_images = await download_messages_bytes(messages)
+    await run_uniqueness_job(raw_images, copies, chat_id, prompt_msg)
 
 
 # =====================================================================
@@ -566,8 +615,8 @@ async def finalize_album_collect(group_id: str, chat_id: int, prompt_msg: Messag
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
     await message.answer(
-        "Привет! Кинь фото или альбом.\n"
-        "Можно сразу указать число копий в подписи (например <code>10</code>) или ввести число после отправки.",
+        "Привет! Кинь фото или альбом — сразу верну архив с уникализированными копиями (по умолчанию 1 копия на фото, бережно под аватарки).\n"
+        "Или скинь список имён текстом — заменю похожие буквы между кириллицей и латиницей.",
         parse_mode="HTML",
     )
 
@@ -577,25 +626,10 @@ async def on_photo(message: Message):
     chat_id = message.chat.id
 
     if not message.media_group_id:
-        caption_copies = extract_copies_from_text(message.caption)
-        if caption_copies is not None:
-            status_msg = await message.reply(
-                f"⚙️ Делаю <b>{caption_copies}</b> уникальных копий...",
-                parse_mode="HTML",
-            )
-            raw_images = await download_messages_bytes([message])
-            await run_uniqueness_job(raw_images, caption_copies, chat_id, status_msg)
-            return
-
-        prompt_msg = await message.reply(
-            f"Сколько сделать копий? Введите число от <b>{MIN_COPIES}</b> до <b>{MAX_COPIES}</b> или нажмите кнопку:",
-            parse_mode="HTML",
-            reply_markup=copies_keyboard(),
-        )
-        pending_jobs[chat_id] = {
-            "messages": [message],
-            "prompt_msg": prompt_msg,
-        }
+        copies = extract_copies_from_caption(message.caption)
+        status_msg = await message.reply("⚙️ Уникализирую...")
+        raw_images = await download_messages_bytes([message])
+        await run_uniqueness_job(raw_images, copies, chat_id, status_msg)
         return
 
     group_id = message.media_group_id
@@ -606,41 +640,13 @@ async def on_photo(message: Message):
     album_buffer[group_id].append(message)
 
 
-@dp.callback_query(F.data.startswith("copies:"))
-async def on_copies_button(callback: CallbackQuery):
-    chat_id = callback.message.chat.id if callback.message else callback.from_user.id
-    job = pending_jobs.pop(chat_id, None)
-    if not job:
-        await callback.answer("Нет активного фото для обработки.", show_alert=True)
-        return
-
-    copies = int(callback.data.split(":", 1)[1])
-    await callback.answer()
-    status_msg = job["prompt_msg"]
-    await status_msg.edit_text(f"⚙️ Делаю <b>{copies}</b> уникальных копий...", parse_mode="HTML")
-    raw_images = await download_messages_bytes(job["messages"])
-    await run_uniqueness_job(raw_images, copies, chat_id, status_msg)
-
-
 @dp.message(F.text & ~F.text.startswith("/"))
-async def on_copies_text(message: Message):
-    chat_id = message.chat.id
-    if chat_id not in pending_jobs:
+async def on_names_text(message: Message):
+    raw_text = message.text or ""
+    if not raw_text.strip():
         return
-
-    copies = extract_copies_from_text(message.text)
-    if copies is None:
-        await message.reply(
-            f"Введите число от <b>{MIN_COPIES}</b> до <b>{MAX_COPIES}</b>.",
-            parse_mode="HTML",
-        )
-        return
-
-    job = pending_jobs.pop(chat_id)
-    status_msg = job["prompt_msg"]
-    await status_msg.edit_text(f"⚙️ Делаю <b>{copies}</b> уникальных копий...", parse_mode="HTML")
-    raw_images = await download_messages_bytes(job["messages"])
-    await run_uniqueness_job(raw_images, copies, chat_id, status_msg)
+    converted = process_names_list(raw_text)
+    await message.reply(converted)
 
 
 async def main():
