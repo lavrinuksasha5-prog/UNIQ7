@@ -26,85 +26,95 @@ album_buffer: dict[str, list[Message]] = {}
 
 
 # =====================================================================
-# --- ЗАМЕНА БУКВ: ЛАТИНИЦА <-> КИРИЛЛИЦА (ГОМОГЛИФЫ) ---
+# --- БЕЛЫЙ СПИСОК ГОМОГЛИФОВ (100% ВИЗУАЛЬНОЕ СОВПАДЕНИЕ В TELEGRAM) ---
 # =====================================================================
-LATIN_TO_CYRILLIC = {
-    "A": "А", "a": "а",
+# Строго без строчных k/к, m/м, t/т, h/н, b/в, y/у и редких символов,
+# которые ломают высоту или форму строки.
+SAFE_LATIN_TO_CYRILLIC = {
+    "A": "А",
+    "a": "а",
     "B": "В",
-    "C": "С", "c": "с",
-    "E": "Е", "e": "е",
+    "C": "С",
+    "c": "с",
+    "E": "Е",
+    "e": "е",
     "H": "Н",
-    "I": "І", "i": "і",
-    "J": "Ј", "j": "ј",
-    "K": "К", "k": "к",
+    "I": "І",
+    "i": "і",
+    "K": "К",
     "M": "М",
-    "O": "О", "o": "о",
-    "P": "Р", "p": "р",
-    "S": "Ѕ", "s": "ѕ",
+    "O": "О",
+    "o": "о",
+    "P": "Р",
+    "p": "р",
     "T": "Т",
-    "X": "Х", "x": "х",
-    "y": "у",
+    "X": "Х",
+    "x": "х",
 }
 
-CYRILLIC_TO_LATIN = {
-    "А": "A", "а": "a",
+SAFE_CYRILLIC_TO_LATIN = {
+    "А": "A",
+    "а": "a",
     "В": "B",
-    "С": "C", "с": "c",
-    "Е": "E", "е": "e",
+    "С": "C",
+    "с": "c",
+    "Е": "E",
+    "е": "e",
     "Н": "H",
-    "І": "I", "і": "i",
-    "Ј": "J", "ј": "j",
-    "К": "K", "к": "k",
+    "І": "I",
+    "і": "i",
+    "К": "K",
     "М": "M",
-    "О": "O", "о": "o",
-    "Р": "P", "р": "p",
-    "Ѕ": "S", "ѕ": "s",
+    "О": "O",
+    "о": "o",
+    "Р": "P",
+    "р": "p",
     "Т": "T",
-    "Х": "X", "х": "x",
-    "у": "y",
+    "Х": "X",
+    "х": "x",
 }
 
 
 def homoglyph_swap_name(name: str) -> str:
     """
-    Меняет латинские буквы на похожие кириллические и кириллические на похожие латинские.
-    Старается затронуть хотя бы часть подходящих букв, чтобы имя реально изменилось.
+    Заменяет только те буквы, которые визуально неотличимы в интерфейсе Telegram.
     """
     candidates = []
     for idx, ch in enumerate(name):
-        if ch in LATIN_TO_CYRILLIC:
-            candidates.append((idx, LATIN_TO_CYRILLIC[ch]))
-        elif ch in CYRILLIC_TO_LATIN:
-            candidates.append((idx, CYRILLIC_TO_LATIN[ch]))
+        if ch in SAFE_LATIN_TO_CYRILLIC:
+            candidates.append((idx, SAFE_LATIN_TO_CYRILLIC[ch]))
+        elif ch in SAFE_CYRILLIC_TO_LATIN:
+            candidates.append((idx, SAFE_CYRILLIC_TO_LATIN[ch]))
 
     if not candidates:
         return name
 
-    # Меняем от половины до всех доступных букв-кандидатов
-    num_to_swap = random.randint(max(1, len(candidates) // 2), len(candidates))
-    chosen_indices = set(idx for idx, _ in random.sample(candidates, num_to_swap))
+    # Меняем аккуратно от 1 до половины-максимума безопасных букв
+    min_swaps = 1
+    max_swaps = len(candidates)
+    num_to_swap = random.randint(min_swaps, max_swaps)
+    chosen_indices = {idx for idx, _ in random.sample(candidates, num_to_swap)}
 
     chars = list(name)
     for idx, ch in enumerate(chars):
         if idx in chosen_indices:
-            if ch in LATIN_TO_CYRILLIC:
-                chars[idx] = LATIN_TO_CYRILLIC[ch]
-            elif ch in CYRILLIC_TO_LATIN:
-                chars[idx] = CYRILLIC_TO_LATIN[ch]
+            if ch in SAFE_LATIN_TO_CYRILLIC:
+                chars[idx] = SAFE_LATIN_TO_CYRILLIC[ch]
+            elif ch in SAFE_CYRILLIC_TO_LATIN:
+                chars[idx] = SAFE_CYRILLIC_TO_LATIN[ch]
 
     return "".join(chars)
 
 
 def process_names_list(raw_text: str) -> str:
-    """Обрабатывает многострочный список имён."""
+    """Обрабатывает многострочный список имён, не трогая эмодзи и пробелы."""
     lines = raw_text.splitlines()
     result_lines = []
     for line in lines:
-        stripped = line.strip()
-        if not stripped:
+        if not line.strip():
             result_lines.append("")
             continue
-        result_lines.append(homoglyph_swap_name(stripped))
+        result_lines.append(homoglyph_swap_name(line))
     return "\n".join(result_lines)
 
 
@@ -112,12 +122,6 @@ def process_names_list(raw_text: str) -> str:
 # --- РАЗНЫЙ ПОЧЕРК ИМЕН ФАЙЛОВ ПОД КАЖДЫЙ ЦИФРОВОЙ ПРИНЦИП ---
 # =====================================================================
 def generate_name_for_method(method_id: int) -> str:
-    """
-    Возвращает имя файла с расширением в стиле конкретного цифрового принципа:
-      - method_id == 0: длинный mixed-case (20-24 символа), .jpeg
-      - method_id == 1: средний mixed-case (12-15 символов), .jpg
-      - method_id == 2: короткий lowercase hex (7-10 символов), .jpeg
-    """
     mixed_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     hex_chars = "0123456789abcdef"
 
@@ -132,12 +136,10 @@ def generate_name_for_method(method_id: int) -> str:
 
 
 def generate_random_archive_name() -> str:
-    """Генерирует случайное имя ZIP-архива."""
     return f"{generate_name_for_method(random.randint(0, 2)).rsplit('.', 1)[0]}.zip"
 
 
 def extract_copies_from_caption(caption: str | None) -> int:
-    """По умолчанию 1 копия; если в подписи явное число 1..MAX_COPIES — берёт его."""
     if not caption:
         return DEFAULT_COPIES
     cleaned = caption.strip()
@@ -171,7 +173,6 @@ def _deg_to_dms(deg: float) -> tuple[tuple[int, int], tuple[int, int], tuple[int
 
 
 def generate_random_exif(profile_id: int = 0) -> bytes:
-    """Создаёт свежий валидный EXIF-блок без старых данных."""
     profiles = [
         [
             (b"Apple", b"iPhone 14 Pro", b"17.5.1"),
@@ -245,7 +246,6 @@ def generate_random_exif(profile_id: int = 0) -> bytes:
 # --- ВИЗУАЛЬНАЯ УНИКАЛИЗАЦИЯ (БЕРЕЖНО ПОД АВАТАРКИ + ЗАМЕТНЫЙ ЭФФЕКТ) ---
 # =====================================================================
 def safe_rotate_and_crop(img: Image.Image, angle_deg: float) -> Image.Image:
-    """Минимальный наклон с кропом без пустых углов, чтобы не резать края аватарки."""
     if abs(angle_deg) < 0.05:
         return img
 
@@ -353,13 +353,8 @@ def apply_filter_preset(img: Image.Image, filter_name: str, intensity_pct: int) 
 
 
 def apply_visual_uniqueness(img: Image.Image) -> Image.Image:
-    """
-    Визуальная уникализация с минимальной потерей краёв (под аватарки в ТГ),
-    но с ощутимыми глазу отличиями по тону, контрасту и фильтрам.
-    """
     out = img.convert("RGB")
 
-    # 1. Очень деликатный микро-кроп (до ~1%), чтобы сохранить края и углы
     w, h = out.size
     left_crop = random.randint(0, max(1, int(w * 0.01)))
     right_crop = random.randint(0, max(1, int(w * 0.01)))
@@ -371,11 +366,9 @@ def apply_visual_uniqueness(img: Image.Image) -> Image.Image:
                 (w, h), Image.Resampling.LANCZOS
             )
 
-    # 2. Мягкий наклон (0.25° - 0.9°), чтобы не съедать углы на аватарке
     angle = random.uniform(0.25, 0.9) * random.choice([-1, 1])
     out = safe_rotate_and_crop(out, angle)
 
-    # 3. Заметная, но чистая коррекция параметров
     out = ImageEnhance.Brightness(out).enhance(1.0 + random.uniform(-0.07, 0.07))
     out = ImageEnhance.Contrast(out).enhance(1.0 + random.uniform(-0.08, 0.10))
     out = ImageEnhance.Color(out).enhance(1.0 + random.uniform(-0.08, 0.10))
@@ -383,11 +376,9 @@ def apply_visual_uniqueness(img: Image.Image) -> Image.Image:
     out = adjust_shadows_highlights(out, random.uniform(-14.0, 14.0), random.uniform(-14.0, 14.0))
     out = apply_warmth_and_tint(out, random.uniform(-0.05, 0.05), random.uniform(-0.025, 0.025))
 
-    # 4. Мягкая виньетка
     if random.random() < 0.65:
         out = apply_soft_vignette(out, random.randint(-15, 15))
 
-    # 5. Фильтр с заметной интенсивностью (45..80%)
     filters = [
         "golden",
         "cold_light",
@@ -406,7 +397,6 @@ def apply_visual_uniqueness(img: Image.Image) -> Image.Image:
 # --- 3 РАЗНЫХ ПРИНЦИПА ЦИФРОВОЙ УНИКАЛИЗАЦИИ ---
 # =====================================================================
 def digital_principle_1_noise_lanczos(img: Image.Image) -> bytes:
-    """Принцип 1: LANCZOS + тонкий пиксельный шум + subsampling 4:4:4."""
     w, h = img.size
     dw = random.choice([-3, -2, -1, 1, 2, 3])
     dh = random.choice([-3, -2, -1, 1, 2, 3])
@@ -439,7 +429,6 @@ def digital_principle_1_noise_lanczos(img: Image.Image) -> bytes:
 
 
 def digital_principle_2_ycbcr_bicubic(img: Image.Image) -> bytes:
-    """Принцип 2: BICUBIC + конвертация через YCbCr + subsampling 4:2:2."""
     w, h = img.size
     dw = random.choice([-3, -2, -1, 1, 2, 3])
     dh = random.choice([-3, -2, -1, 1, 2, 3])
@@ -469,7 +458,6 @@ def digital_principle_2_ycbcr_bicubic(img: Image.Image) -> bytes:
 
 
 def digital_principle_3_reencode_progressive(img: Image.Image) -> bytes:
-    """Принцип 3: промежуточное JPEG-пересжатие + HAMMING + progressive JPEG."""
     w, h = img.size
     dw = random.choice([-3, -2, -1, 1, 2, 3])
     dh = random.choice([-3, -2, -1, 1, 2, 3])
@@ -511,7 +499,6 @@ DIGITAL_METHODS = [
 
 
 def build_balanced_method_schedule(total_items: int) -> list[tuple[int, callable]]:
-    """Равномерно распределяет 3 цифровых принципа по всем выходным фото."""
     if total_items <= 0:
         return []
     num_methods = len(DIGITAL_METHODS)
@@ -615,8 +602,8 @@ async def finalize_album_collect(group_id: str, chat_id: int, prompt_msg: Messag
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
     await message.answer(
-        "Привет! Кинь фото или альбом — сразу верну архив с уникализированными копиями (по умолчанию 1 копия на фото, бережно под аватарки).\n"
-        "Или скинь список имён текстом — заменю похожие буквы между кириллицей и латиницей.",
+        "Привет! Кинь фото или альбом — сразу верну архив с уникализированными копиями (по умолчанию 1 копия на фото).\n"
+        "Или скинь список имён текстом — заменю только 100% визуально одинаковые буквы между кириллицей и латиницей.",
         parse_mode="HTML",
     )
 
