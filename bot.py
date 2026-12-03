@@ -18,6 +18,8 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 TOKEN = os.getenv("BOT_TOKEN")
 DEFAULT_COPIES = 1
 MAX_COPIES = 30
+MIN_SWAP_RATIO = 0.15
+MAX_SWAP_RATIO = 0.75
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -28,8 +30,6 @@ album_buffer: dict[str, list[Message]] = {}
 # =====================================================================
 # --- БЕЛЫЙ СПИСОК ГОМОГЛИФОВ (100% ВИЗУАЛЬНОЕ СОВПАДЕНИЕ В TELEGRAM) ---
 # =====================================================================
-# Строго без строчных k/к, m/м, t/т, h/н, b/в, y/у и редких символов,
-# которые ломают высоту или форму строки.
 SAFE_LATIN_TO_CYRILLIC = {
     "A": "А",
     "a": "а",
@@ -77,31 +77,37 @@ SAFE_CYRILLIC_TO_LATIN = {
 
 def homoglyph_swap_name(name: str) -> str:
     """
-    Заменяет только те буквы, которые визуально неотличимы в интерфейсе Telegram.
+    Выборочно заменяет от 15% до 75% подходящих букв с максимальным разбросом
+    внутри этого диапазона, сохраняя визуальную чистоту строки.
     """
-    candidates = []
-    for idx, ch in enumerate(name):
-        if ch in SAFE_LATIN_TO_CYRILLIC:
-            candidates.append((idx, SAFE_LATIN_TO_CYRILLIC[ch]))
-        elif ch in SAFE_CYRILLIC_TO_LATIN:
-            candidates.append((idx, SAFE_CYRILLIC_TO_LATIN[ch]))
+    candidate_indices = [
+        idx
+        for idx, ch in enumerate(name)
+        if ch in SAFE_LATIN_TO_CYRILLIC or ch in SAFE_CYRILLIC_TO_LATIN
+    ]
 
-    if not candidates:
+    total_candidates = len(candidate_indices)
+    if total_candidates == 0:
         return name
 
-    # Меняем аккуратно от 1 до половины-максимума безопасных букв
-    min_swaps = 1
-    max_swaps = len(candidates)
-    num_to_swap = random.randint(min_swaps, max_swaps)
-    chosen_indices = {idx for idx, _ in random.sample(candidates, num_to_swap)}
+    max_allowed = max(1, math.floor(total_candidates * MAX_SWAP_RATIO))
+    min_allowed = min(max_allowed, max(1, math.ceil(total_candidates * MIN_SWAP_RATIO)))
+
+    # Максимальный разброс внутри окна 15%..75% + случайный сдвиг по количеству
+    ratio = random.uniform(MIN_SWAP_RATIO, MAX_SWAP_RATIO)
+    jitter = random.choice([-1, 0, 0, 1])
+    raw_count = int(round(total_candidates * ratio)) + jitter
+    num_to_swap = max(min_allowed, min(max_allowed, raw_count))
+
+    chosen_indices = set(random.sample(candidate_indices, num_to_swap))
 
     chars = list(name)
-    for idx, ch in enumerate(chars):
-        if idx in chosen_indices:
-            if ch in SAFE_LATIN_TO_CYRILLIC:
-                chars[idx] = SAFE_LATIN_TO_CYRILLIC[ch]
-            elif ch in SAFE_CYRILLIC_TO_LATIN:
-                chars[idx] = SAFE_CYRILLIC_TO_LATIN[ch]
+    for idx in chosen_indices:
+        ch = chars[idx]
+        if ch in SAFE_LATIN_TO_CYRILLIC:
+            chars[idx] = SAFE_LATIN_TO_CYRILLIC[ch]
+        elif ch in SAFE_CYRILLIC_TO_LATIN:
+            chars[idx] = SAFE_CYRILLIC_TO_LATIN[ch]
 
     return "".join(chars)
 
@@ -603,7 +609,7 @@ async def finalize_album_collect(group_id: str, chat_id: int, prompt_msg: Messag
 async def cmd_start(message: Message):
     await message.answer(
         "Привет! Кинь фото или альбом — сразу верну архив с уникализированными копиями (по умолчанию 1 копия на фото).\n"
-        "Или скинь список имён текстом — заменю только 100% визуально одинаковые буквы между кириллицей и латиницей.",
+        "Или скинь список имён текстом — заменю от 15% до 75% визуально одинаковых букв с разбросом.",
         parse_mode="HTML",
     )
 
